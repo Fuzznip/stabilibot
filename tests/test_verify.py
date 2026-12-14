@@ -1,0 +1,193 @@
+"""Join gate tests. Discord is faked; nothing here touches the network."""
+import os
+from datetime import datetime, timedelta, timezone
+from types import SimpleNamespace
+import unittest
+from unittest.mock import AsyncMock, MagicMock, patch
+
+os.environ.setdefault("GUILD_ID", "1")
+
+import discord
+from cogs import verify
+
+NOW = datetime(2026, 6, 1, tzinfo=timezone.utc)
+ROLE_CREATED = NOW - timedelta(days=30)
+
+
+def role(name, created_at=ROLE_CREATED):
+    return SimpleNamespace(name=name, created_at=created_at)
+
+
+EVERYONE, UNVERIFIED, GUEST, APPLICANT = role("@everyone"), role("Unverified"), role("Guest"), role("Applicant")
+
+
+def member(id, roles=(), joined_hours_ago=1, bot=False):
+    m = MagicMock(spec=discord.Member)
+    m.id, m.bot, m.roles = id, bot, [EVERYONE, *roles]
+    m.joined_at = NOW - timedelta(hours=joined_hours_ago)
+    m.mention = f"<@{id}>"
+    return m
+
+
+def guild(members=(), channels=()):
+    g = MagicMock()
+    g.roles = [EVERYONE, UNVERIFIED, GUEST, APPLICANT]
+    g.members, g.text_channels = list(members), list(channels)
+    g.get_member.side_effect = lambda id: next((m for m in g.members if m.id == id), None)
+    g.get_channel.return_value = None
+    for m in g.members:
+        m.guild = g
+    return g
+
+
+def vouch_channel(newcomer_id, friend_id, age_hours=1):
+    return SimpleNamespace(topic=verify.vouch_topic(newcomer_id, friend_id),
+                           created_at=NOW - timedelta(hours=age_hours), delete=AsyncMock())
+
+
+class HelperTests(unittest.TestCase):
+    def test_rsn_validation(self):
+        for good in ("Zezima", "Iron Man 99", "a-b_c"):
+            self.assertTrue(verify.valid_rsn(good), good)
+        for bad in ("", "   ", "thirteen chars", "bad!name", "http://x.co"):
+            self.assertFalse(verify.valid_rsn(bad), bad)
+
+    def test_topic_round_trip(self):
+        self.assertEqual(verify.parse_vouch_topic(verify.vouch_topic(11, 22)), (11, 22))
+        for other in (None, "", "general chat", "verify-vouch newcomer=1 friend=x"):
+            self.assertIsNone(verify.parse_vouch_topic(other))
+
+    def test_who_can_vouch(self):
+        newcomer = member(1, [UNVERIFIED])
+        self.assertIsNone(verify.vouch_problem(newcomer, member(2, [GUEST]), UNVERIFIED))
+        self.assertIsNotNone(verify.vouch_problem(newcomer, newcomer, UNVERIFIED))
+        self.assertIsNotNone(verify.vouch_problem(newcomer, member(3, bot=True), UNVERIFIED))
+        self.assertIsNotNone(verify.vouch_problem(newcomer, member(4, [UNVERIFIED]), UNVERIFIED))
+        self.assertIsNotNone(verify.vouch_problem(newcomer, SimpleNamespace(id=5), UNVERIFIED))  # not a Member
+        self.assertIsNotNone(verify.vouch_problem(newcomer, None, UNVERIFIED))
+
+
+class UiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_views_are_persistent_and_modals_serialise(self):
+        self.assertTrue(verify.VerifyPanel().is_persistent())
+        self.assertTrue(verify.VouchView().is_persistent())
+        payload = verify.FriendModal().to_dict()
+        label = payload["components"][0]
+        self.assertEqual(label["type"], discord.ComponentType.label.value)
+        self.assertEqual(label["component"]["type"], discord.ComponentType.user_select.value)
+        self.assertEqual(verify.RsnModal().to_dict()["components"][0]["components"][0]["max_length"], 12)
+
+    async def test_panel_refuses_verified_members(self):
+        clicker = member(1, [GUEST])
+        g = guild([clicker])
+        interaction = SimpleNamespace(guild=g, user=clicker, response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock()))
+        await verify.VerifyPanel().clan.callback(interaction)
+        interaction.response.send_modal.assert_not_awaited()
+        clicker.roles.append(UNVERIFIED)
+        await verify.VerifyPanel().friend.callback(interaction)
+        self.assertIsInstance(interaction.response.send_modal.call_args.args[0], verify.FriendModal)
+
+    async def test_rsn_submit_swaps_roles(self):
+        newcomer = member(1, [UNVERIFIED])
+        g = guild([newcomer])
+        modal = verify.RsnModal()
+        modal.rsn.value = " Zezima "
+        interaction = SimpleNamespace(guild=g, user=newcomer, followup=SimpleNamespace(send=AsyncMock()),
+                                      response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()))
+        for answer in (False, None):  # not on hiscores, hiscores unreachable
+            with patch.object(verify, "on_hiscores", AsyncMock(return_value=answer)):
+                await modal.callback(interaction)
+            newcomer.add_roles.assert_not_awaited()
+        with patch.object(verify, "on_hiscores", AsyncMock(return_value=True)) as lookup:
+            await modal.callback(interaction)
+        lookup.assert_awaited_once_with("Zezima")
+        newcomer.add_roles.assert_awaited_once()
+        self.assertIs(newcomer.add_roles.call_args.args[0], APPLICANT)
+        self.assertIs(newcomer.remove_roles.call_args.args[0], UNVERIFIED)
+
+    async def test_bad_rsn_changes_nothing(self):
+        newcomer = member(1, [UNVERIFIED])
+        modal = verify.RsnModal()
+        modal.rsn.value = "discord.gg/scam"
+        interaction = SimpleNamespace(guild=guild([newcomer]), user=newcomer, response=SimpleNamespace(send_message=AsyncMock()))
+        await modal.callback(interaction)
+        newcomer.add_roles.assert_not_awaited()
+
+    def vouch_click(self, clicker, g, channel, kick_members=False):
+        clicker.guild_permissions = SimpleNamespace(kick_members=kick_members)
+        return SimpleNamespace(guild=g, user=clicker, channel=channel, followup=SimpleNamespace(send=AsyncMock()),
+                               response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()))
+
+    async def test_only_the_named_friend_or_staff_can_answer(self):
+        newcomer, friend, stranger, staff = member(1, [UNVERIFIED]), member(2, [GUEST]), member(3, [GUEST]), member(4)
+        channel = vouch_channel(1, 2)
+        g = guild([newcomer, friend, stranger, staff], [channel])
+        await verify.VouchView().yes.callback(self.vouch_click(stranger, g, channel))
+        newcomer.add_roles.assert_not_awaited()
+        channel.delete.assert_not_awaited()
+        await verify.VouchView().yes.callback(self.vouch_click(staff, g, channel, kick_members=True))
+        self.assertIs(newcomer.add_roles.call_args.args[0], GUEST)
+        channel.delete.assert_awaited_once()
+
+    async def test_friend_yes_admits_and_no_kicks(self):
+        newcomer, friend = member(1, [UNVERIFIED]), member(2, [GUEST])
+        channel = vouch_channel(1, 2)
+        g = guild([newcomer, friend], [channel])
+        await verify.VouchView().yes.callback(self.vouch_click(friend, g, channel))
+        self.assertIs(newcomer.add_roles.call_args.args[0], GUEST)
+        self.assertIs(newcomer.remove_roles.call_args.args[0], UNVERIFIED)
+        newcomer.kick.assert_not_awaited()
+        channel.delete.assert_awaited_once()
+
+        channel = vouch_channel(1, 2)
+        await verify.VouchView().no.callback(self.vouch_click(friend, g, channel))
+        newcomer.kick.assert_awaited_once()
+        channel.delete.assert_awaited_once()
+
+
+class SweepTests(unittest.IsolatedAsyncioTestCase):
+    async def sweep(self, g):
+        with patch.object(discord.utils, "utcnow", return_value=NOW):
+            await verify.Verify(MagicMock()).run_sweep(g)
+
+    async def test_tags_missed_joiners_and_kicks_overdue_only(self):
+        missed = member(1)                                             # joined while bot was down
+        fresh = member(2, [UNVERIFIED], joined_hours_ago=2)
+        overdue = member(3, [UNVERIFIED], joined_hours_ago=49)
+        verified = member(4, [GUEST], joined_hours_ago=500)
+        old_roleless = member(5, joined_hours_ago=24 * 400)            # predates the gate
+        old_tagged = member(6, [UNVERIFIED], joined_hours_ago=24 * 400)  # tagged by hand
+        a_bot = member(7, bot=True)
+        await self.sweep(guild([missed, fresh, overdue, verified, old_roleless, old_tagged, a_bot]))
+        self.assertIs(missed.add_roles.call_args.args[0], UNVERIFIED)
+        overdue.kick.assert_awaited_once()
+        for untouched in (fresh, verified, old_roleless, old_tagged, a_bot):
+            untouched.kick.assert_not_awaited()
+            untouched.add_roles.assert_not_awaited()
+        missed.kick.assert_not_awaited()
+
+    async def test_kick_can_be_disabled(self):
+        overdue = member(3, [UNVERIFIED], joined_hours_ago=49)
+        with patch.object(verify, "KICK_AFTER_HOURS", 0):
+            await self.sweep(guild([overdue]))
+        overdue.kick.assert_not_awaited()
+
+    async def test_closes_stale_and_orphaned_vouch_channels(self):
+        waiting, stale, orphan = vouch_channel(1, 9, age_hours=2), vouch_channel(2, 9, age_hours=25), vouch_channel(404, 9)
+        other = SimpleNamespace(topic="general chat", created_at=NOW - timedelta(days=900), delete=AsyncMock())
+        g = guild([member(1, [UNVERIFIED]), member(2, [UNVERIFIED])], [waiting, stale, orphan, other])
+        await self.sweep(g)
+        stale.delete.assert_awaited_once()
+        orphan.delete.assert_awaited_once()
+        waiting.delete.assert_not_awaited()
+        other.delete.assert_not_awaited()
+
+    async def test_inert_without_the_role(self):
+        g = guild([member(1)])
+        g.roles = [EVERYONE]
+        await self.sweep(g)
+        g.members[0].add_roles.assert_not_awaited()
+
+
+if __name__ == "__main__":
+    unittest.main()
