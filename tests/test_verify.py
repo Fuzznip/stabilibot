@@ -8,17 +8,23 @@ from unittest.mock import AsyncMock, MagicMock, patch
 os.environ.setdefault("GUILD_ID", "1")
 
 import discord
-from cogs import verify
+from cogs import tickets, verify
 
 NOW = datetime(2026, 6, 1, tzinfo=timezone.utc)
 ROLE_CREATED = NOW - timedelta(days=30)
 
 
+class Role(SimpleNamespace):
+    __hash__ = object.__hash__  # roles are used as permission-overwrite keys
+
+
 def role(name, created_at=ROLE_CREATED):
-    return SimpleNamespace(name=name, created_at=created_at)
+    return Role(name=name, created_at=created_at)
 
 
 EVERYONE, UNVERIFIED, GUEST, APPLICANT = role("@everyone"), role("Unverified"), role("Guest"), role("Applicant")
+STAFF = role("Staff")
+STAFF.mention = "<@&staff>"
 
 
 def member(id, roles=(), joined_hours_ago=1, bot=False):
@@ -31,7 +37,8 @@ def member(id, roles=(), joined_hours_ago=1, bot=False):
 
 def guild(members=(), channels=()):
     g = MagicMock()
-    g.roles = [EVERYONE, UNVERIFIED, GUEST, APPLICANT]
+    g.roles = [EVERYONE, UNVERIFIED, GUEST, APPLICANT, STAFF]
+    g.default_role = EVERYONE
     g.members, g.text_channels = list(members), list(channels)
     g.get_member.side_effect = lambda id: next((m for m in g.members if m.id == id), None)
     g.get_channel.return_value = None
@@ -56,6 +63,12 @@ class HelperTests(unittest.TestCase):
         self.assertEqual(verify.parse_vouch_topic(verify.vouch_topic(11, 22)), (11, 22))
         for other in (None, "", "general chat", "verify-vouch newcomer=1 friend=x"):
             self.assertIsNone(verify.parse_vouch_topic(other))
+
+    def test_total_level_parsing(self):
+        self.assertEqual(verify.parse_total_level("123456,1812,98765432\n1,99,13034431\n"), 1812)
+        self.assertEqual(verify.parse_total_level("-1,-1,-1\n"), 0)  # unranked overall
+        for junk in ("", "<html>busy</html>", "1"):
+            self.assertIsNone(verify.parse_total_level(junk))
 
     def test_who_can_vouch(self):
         newcomer = member(1, [UNVERIFIED])
@@ -87,23 +100,56 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
         await verify.VerifyPanel().friend.callback(interaction)
         self.assertIsInstance(interaction.response.send_modal.call_args.args[0], verify.FriendModal)
 
-    async def test_rsn_submit_swaps_roles(self):
-        newcomer = member(1, [UNVERIFIED])
-        g = guild([newcomer])
+    def rsn_submit(self, newcomer, rsn=" Zezima "):
         modal = verify.RsnModal()
-        modal.rsn.value = " Zezima "
-        interaction = SimpleNamespace(guild=g, user=newcomer, followup=SimpleNamespace(send=AsyncMock()),
+        modal.rsn.value = rsn
+        interaction = SimpleNamespace(guild=guild([newcomer]), user=newcomer, followup=SimpleNamespace(send=AsyncMock()),
                                       response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()))
-        for answer in (False, None):  # not on hiscores, hiscores unreachable
-            with patch.object(verify, "on_hiscores", AsyncMock(return_value=answer)):
-                await modal.callback(interaction)
-            newcomer.add_roles.assert_not_awaited()
-        with patch.object(verify, "on_hiscores", AsyncMock(return_value=True)) as lookup:
+        return modal, interaction
+
+    async def test_rsn_submit_swaps_roles_and_sets_nickname(self):
+        newcomer = member(1, [UNVERIFIED])
+        modal, interaction = self.rsn_submit(newcomer)
+        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)) as lookup:
             await modal.callback(interaction)
         lookup.assert_awaited_once_with("Zezima")
         newcomer.add_roles.assert_awaited_once()
         self.assertIs(newcomer.add_roles.call_args.args[0], APPLICANT)
         self.assertIs(newcomer.remove_roles.call_args.args[0], UNVERIFIED)
+        self.assertEqual(newcomer.edit.call_args.kwargs["nick"], "Zezima")
+        self.assertNotIn("minimum requirements", interaction.followup.send.call_args.args[0])
+
+    async def test_missing_or_unreachable_hiscores_offers_a_ticket(self):
+        newcomer = member(1, [UNVERIFIED])
+        modal, interaction = self.rsn_submit(newcomer)
+        for answer in (False, None):  # not on hiscores, hiscores unreachable
+            with patch.object(verify, "hiscores_total", AsyncMock(return_value=answer)):
+                await modal.callback(interaction)
+            self.assertIsInstance(interaction.followup.send.call_args.kwargs["view"], tickets.TicketPanel)
+        self.assertEqual(interaction.followup.send.await_count, 2)
+        newcomer.add_roles.assert_not_awaited()
+        newcomer.edit.assert_not_awaited()
+
+    async def test_below_total_requirement_still_verifies_with_a_notice(self):
+        for total in (0, verify.MIN_TOTAL_LEVEL - 1):
+            newcomer = member(1, [UNVERIFIED])
+            modal, interaction = self.rsn_submit(newcomer)
+            with patch.object(verify, "hiscores_total", AsyncMock(return_value=total)):
+                await modal.callback(interaction)
+            self.assertIs(newcomer.add_roles.call_args.args[0], APPLICANT)
+            self.assertEqual(newcomer.edit.call_args.kwargs["nick"], "Zezima")
+            message = interaction.followup.send.call_args.args[0]
+            self.assertIn("You're verified", message)
+            self.assertIn("minimum requirements", message)
+
+    async def test_nickname_refusal_does_not_block_verifying(self):
+        newcomer = member(1, [UNVERIFIED])
+        newcomer.edit.side_effect = discord.Forbidden(MagicMock(status=403), "missing permissions")
+        modal, interaction = self.rsn_submit(newcomer)
+        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
+            await modal.callback(interaction)
+        newcomer.add_roles.assert_awaited_once()
+        self.assertNotIn("nickname", interaction.followup.send.call_args.args[0])
 
     async def test_bad_rsn_changes_nothing(self):
         newcomer = member(1, [UNVERIFIED])
@@ -166,6 +212,13 @@ class SweepTests(unittest.IsolatedAsyncioTestCase):
             untouched.add_roles.assert_not_awaited()
         missed.kick.assert_not_awaited()
 
+    async def test_open_ticket_holds_off_the_kick(self):
+        overdue = member(3, [UNVERIFIED], joined_hours_ago=49)
+        ticket = SimpleNamespace(topic=tickets.ticket_topic(3), created_at=NOW, delete=AsyncMock())
+        await self.sweep(guild([overdue], [ticket]))
+        overdue.kick.assert_not_awaited()
+        ticket.delete.assert_not_awaited()
+
     async def test_kick_can_be_disabled(self):
         overdue = member(3, [UNVERIFIED], joined_hours_ago=49)
         with patch.object(verify, "KICK_AFTER_HOURS", 0):
@@ -187,6 +240,65 @@ class SweepTests(unittest.IsolatedAsyncioTestCase):
         g.roles = [EVERYONE]
         await self.sweep(g)
         g.members[0].add_roles.assert_not_awaited()
+
+
+class TicketTests(unittest.IsolatedAsyncioTestCase):
+    def click(self, clicker, g, channel, manage_channels=False):
+        clicker.guild_permissions = SimpleNamespace(manage_channels=manage_channels)
+        return SimpleNamespace(guild=g, user=clicker, channel=channel, followup=SimpleNamespace(send=AsyncMock()),
+                               response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()))
+
+    def test_topic_round_trip(self):
+        self.assertEqual(tickets.parse_ticket_topic(tickets.ticket_topic(11)), 11)
+        for other in (None, "", "general chat", verify.vouch_topic(1, 2)):
+            self.assertIsNone(tickets.parse_ticket_topic(other))
+        self.assertIsNone(verify.parse_vouch_topic(tickets.ticket_topic(11)))
+
+    async def test_views_are_persistent(self):
+        self.assertTrue(tickets.TicketPanel().is_persistent())
+        self.assertTrue(tickets.TicketView().is_persistent())
+
+    async def test_open_creates_a_private_channel_with_staff(self):
+        opener = member(1, [UNVERIFIED])
+        opener.name = "newbie"
+        g = guild([opener])
+        created = MagicMock(send=AsyncMock(), mention="#ticket-newbie")
+        g.create_text_channel = AsyncMock(return_value=created)
+        panel_channel = SimpleNamespace(category="Welcome")
+        await tickets.TicketPanel().open.callback(self.click(opener, g, panel_channel))
+        kwargs = g.create_text_channel.call_args.kwargs
+        self.assertEqual(g.create_text_channel.call_args.args[0], "ticket-newbie")
+        self.assertEqual(kwargs["category"], "Welcome")
+        self.assertEqual(tickets.parse_ticket_topic(kwargs["topic"]), 1)
+        overwrites = kwargs["overwrites"]
+        self.assertFalse(overwrites[EVERYONE].view_channel)
+        self.assertTrue(overwrites[opener].view_channel)
+        self.assertTrue(overwrites[STAFF].view_channel)
+        self.assertIsInstance(created.send.call_args.kwargs["view"], tickets.TicketView)
+
+    async def test_one_open_ticket_per_person(self):
+        opener = member(1)
+        existing = SimpleNamespace(topic=tickets.ticket_topic(1), mention="#ticket-newbie")
+        g = guild([opener], [existing])
+        g.create_text_channel = AsyncMock()
+        interaction = self.click(opener, g, SimpleNamespace(category=None))
+        await tickets.TicketPanel().open.callback(interaction)
+        g.create_text_channel.assert_not_awaited()
+        self.assertIn("#ticket-newbie", interaction.response.send_message.call_args.args[0])
+
+    async def test_only_opener_or_staff_can_close(self):
+        opener, stranger, staff, admin = member(1), member(2, [GUEST]), member(3, [STAFF]), member(4)
+        g = guild([opener, stranger, staff, admin])
+        for clicker, manage, allowed in ((stranger, False, False), (opener, False, True), (staff, False, True), (admin, True, True)):
+            channel = SimpleNamespace(topic=tickets.ticket_topic(1), name="ticket-newbie", delete=AsyncMock())
+            await tickets.TicketView().close.callback(self.click(clicker, g, channel, manage_channels=manage))
+            self.assertEqual(channel.delete.await_count, 1 if allowed else 0, clicker.id)
+
+    async def test_close_ignores_non_ticket_channels(self):
+        channel = SimpleNamespace(topic="general chat", name="general", delete=AsyncMock())
+        admin = member(4)
+        await tickets.TicketView().close.callback(self.click(admin, guild([admin]), channel, manage_channels=True))
+        channel.delete.assert_not_awaited()
 
 
 if __name__ == "__main__":
