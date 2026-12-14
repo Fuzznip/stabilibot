@@ -203,6 +203,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
         self.shared_pool = True
         self.worker = str(uuid.uuid4())
         self.ready = False
+        # False until the backend holds the current volunteer role holders.
+        self.roles_synced = False
         self.standalone = standalone
         self.loaded = True
         self.command_groups = []
@@ -227,6 +229,45 @@ class Runtime(commands.Cog, name='TrialBoard'):
         v = await self.client.call('volunteer', member)
         return bool(v and v['approved'])
 
+    def holds_volunteer_role(self, member):
+        return bool({r.id for r in member.roles} & set(self.cfg.volunteer_role_ids))
+
+    async def sync_roles(self):
+        """Send the backend everyone who holds the volunteer role right now.
+
+        Covers changes made while the bot was offline or a signal was lost.
+        Skipped unless the member list is complete, because a partial list
+        would remove real volunteers.
+        """
+        guild = self.bot.get_guild(self.cfg.guild_id)
+        if guild is None or not self.bot.intents.members or not guild.chunked:
+            return
+        users = sorted({m.id for ident in self.cfg.volunteer_role_ids
+                        for m in getattr(guild.get_role(ident), 'members', []) if not m.bot})
+        await self.client.call('roles', users=users)
+        self.roles_synced = True
+
+    async def signal_role(self, member, present):
+        try:
+            await self.client.call('role', user=member.id, present=present)
+        except RuleError:
+            # Lost signal: the dispatcher sends the full list on its next cycle.
+            self.roles_synced = False
+            log.error('Trial role change was not recorded; a full sync will follow.')
+
+    @commands.Cog.listener()
+    async def on_member_update(self, before, after):
+        if after.guild.id != self.cfg.guild_id or after.bot:
+            return
+        had, has = self.holds_volunteer_role(before), self.holds_volunteer_role(after)
+        if had != has:
+            await self.signal_role(after, has)
+
+    @commands.Cog.listener()
+    async def on_member_remove(self, member):
+        if member.guild.id == self.cfg.guild_id and self.holds_volunteer_role(member):
+            await self.signal_role(member, False)
+
     async def validate_channels(self):
         guild = self.bot.get_guild(self.cfg.guild_id)
         if guild is None:
@@ -249,7 +290,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
         if staff and not self.is_staff(interaction.user):
             raise RuleError('This action is for configured staff roles only.')
         if volunteer and not await self.is_volunteer(interaction.user):
-            raise RuleError('You need staff approval and the volunteer Discord role first.')
+            raise RuleError('You need the trial board role in Discord first.')
 
     async def app_channel(self,t):
         channel = self.bot.get_channel(t['channel']) or await self.bot.fetch_channel(t['channel'])
@@ -270,7 +311,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
     def card(self,t):
         embed = discord.Embed(title=f"Trial #{t['id']} · {t['status'].replace('_',' ')}",color=0xa32935)
         embed.add_field(name='Applicant',value=f"<@{t['applicant']}>")
-        embed.add_field(name='Application',value=f"<#{t['channel']}>")
+        embed.add_field(name='Application',value=f"<#{t['channel']}>" if t['channel'] else 'Direct message')
         embed.add_field(name='Pool',value='Shared' if self.shared_pool else t['board'].title())
         embed.add_field(name='Voucher',value=f"<@{t['owner']}>" if t['owner'] else 'Unassigned')
         embed.add_field(name='Session length',value=f"{t['duration']//60} minutes")
@@ -295,6 +336,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
             if set(remote[name]) != set(getattr(self.cfg,name)):
                 raise RuleError('Bot and backend trial roles do not match.')
         self.shared_pool = remote['shared_pool']
+        await self.sync_roles()
         for r in data['views']:
             view=TrialView(self,r['trial'],r['revision'],'board' if r['kind']=='card' else 'application')
             self.controls.append(view)
@@ -324,6 +366,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
             await self.validate_channels()
             if not self.ready:
                 await self.restore()
+            if not self.roles_synced:
+                await self.sync_roles()
             for _ in range(12):
                 context=await self.client.call('dispatch',worker=self.worker)
                 if context is None:
@@ -409,17 +453,27 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 'closed':f"Staff recorded the outcome: {t['outcome']}. No Discord roles were changed."
             }[data['event']]
         else:
-            channel=await self.app_channel(t)
             # Volunteers need not have access to private applicant channels.
             # Their confirmations/reminders are delivered to the board separately.
-            mentions=[t['applicant']]
-            view=self.view(t,'application')
+            direct=t['channel'] is None
+            if not direct:
+                channel=await self.app_channel(t)
+                mentions=[t['applicant']]
+                view=self.view(t,'application')
             embed.description='Your trial session is coming up.' if job['kind']=='reminder' else {
                 'availability':'Please add 2–3 possible windows and your timezone using Set availability. Staff can help if the form is unclear.',
                 'confirm':'A volunteer offered this time. Confirm it or reschedule. It is not booked until you confirm.',
                 'booked':'Both sides have agreed on this time. Please use Reschedule if it no longer works.',
                 'expired':'The proposed time was not confirmed. The trial is back in the queue. Use /trial status to see current controls.'
             }[data['event']]
+            if direct:
+                # No application channel is known. Buttons only work inside the
+                # server, so point the applicant at the command instead.
+                embed.description+=f"\n\nIn the Stability server, use /trial status number:{t['id']} to respond."
+                embed.set_footer(text=f"Trial {t['id']} · delivery {job['id']}")
+                member=queue.guild.get_member(t['applicant']) or await queue.guild.fetch_member(t['applicant'])
+                msg=await member.send(embed=embed)
+                return msg.id,None
         embed.set_footer(text=f"Trial {t['id']} · delivery {job['id']}")
         content=' '.join(f'<@{u}>' for u in mentions) or None
         msg=await channel.send(content,embed=embed,view=view,
@@ -487,19 +541,13 @@ def attach_to_bot(bot, cfg, client, standalone=False):
         await client.call('close',ctx.author,number=number,outcome=outcome)
         await ctx.respond('Outcome recorded. No membership/rank roles changed.',ephemeral=True)
 
-    @board.command(name='approve',description='Staff: approve a volunteer; they must opt in separately')
-    async def approve(ctx,member:discord.Member,route:discord.Option(str,choices=['normal','efficient'])='normal',capacity:int=2):
+    @board.command(name='capacity',description='Staff: set how many trials a board member can hold at once')
+    async def capacity(ctx,member:discord.Member,capacity:int=2,route:discord.Option(str,choices=['normal','efficient'])='normal'):
         await command_guard(ctx,staff=True)
-        if member.bot:
-            raise RuleError('Choose a human volunteer.')
-        await client.call('approve',ctx.author,user=member.id,board=route,capacity=capacity)
-        await ctx.respond('Approved in the backend. Staff must grant the configured volunteer role; the volunteer then uses /board availability to opt in.',ephemeral=True)
-
-    @board.command(name='remove',description='Staff: stop new assignments; existing bookings remain visible')
-    async def remove(ctx,member:discord.Member):
-        await command_guard(ctx,staff=True)
-        await client.call('disable',ctx.author,user=member.id)
-        await ctx.respond('Removed from matching. Review /trial list and reassign any existing bookings.',ephemeral=True)
+        if not runtime.holds_volunteer_role(member):
+            raise RuleError('Give them the trial board role first. The role is what puts someone on the board.')
+        await client.call('capacity',ctx.author,user=member.id,board=route,capacity=capacity)
+        await ctx.respond(f'Saved: up to {capacity} trials at once.',ephemeral=True)
 
     @board.command(name='availability',description='Approved volunteers: opt in and set your next available dates')
     async def availability(ctx):
@@ -547,6 +595,8 @@ def attach_to_bot(bot, cfg, client, standalone=False):
             return
         t=await client.call('get',ctx.author,number=job['trial'])
         dest=cfg.queue_channel_id if job['kind'] in ('card','offer','owner') else cfg.staff_channel_id if job['kind'] in ('staff','feedback') else t['channel']
+        if dest is None:
+            raise RuleError('That delivery was a direct message, which cannot be inspected. Use retry.')
         channel=bot.get_channel(dest) or await bot.fetch_channel(dest)
         try:
             msg=await channel.fetch_message(int(message_id))

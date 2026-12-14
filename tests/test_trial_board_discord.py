@@ -75,6 +75,58 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         await modal.callback(submit)
         self.client.call.assert_awaited_once_with('feedback',user,number=7,recommendation='recommend',notes='Listened and participated well.')
         submit.followup.send.assert_awaited_once()
+    def member(self,ident,roles,bot=False):
+        return SimpleNamespace(id=ident,bot=bot,guild=SimpleNamespace(id=1),roles=[SimpleNamespace(id=r) for r in roles])
+    async def test_role_change_signals_backend_only_for_the_volunteer_role(self):
+        await self.runtime.on_member_update(self.member(10,[]),self.member(10,[400]))
+        self.client.call.assert_awaited_once_with('role',user=10,present=True)
+        self.client.call.reset_mock()
+        await self.runtime.on_member_update(self.member(10,[400,5]),self.member(10,[5]))
+        self.client.call.assert_awaited_once_with('role',user=10,present=False)
+        self.client.call.reset_mock()
+        await self.runtime.on_member_update(self.member(10,[400]),self.member(10,[400,5]))   # unrelated role
+        await self.runtime.on_member_update(self.member(11,[],bot=True),self.member(11,[400],bot=True))
+        other=self.member(12,[400]);other.guild=SimpleNamespace(id=2)
+        await self.runtime.on_member_update(self.member(12,[]),other)
+        self.client.call.assert_not_awaited()
+    async def test_leaving_the_server_removes_a_volunteer(self):
+        await self.runtime.on_member_remove(self.member(10,[400]))
+        self.client.call.assert_awaited_once_with('role',user=10,present=False)
+        self.client.call.reset_mock()
+        await self.runtime.on_member_remove(self.member(11,[5]))
+        self.client.call.assert_not_awaited()
+    async def test_lost_role_signal_forces_a_full_sync(self):
+        self.runtime.roles_synced=True
+        self.client.call.side_effect=BackendUnavailable('down')
+        await self.runtime.on_member_update(self.member(10,[]),self.member(10,[400]))
+        self.assertFalse(self.runtime.roles_synced)
+    async def test_full_sync_sends_role_holders_and_needs_a_complete_member_list(self):
+        human,robot=SimpleNamespace(id=10,bot=False),SimpleNamespace(id=11,bot=True)
+        guild=SimpleNamespace(chunked=False,get_role=lambda ident:SimpleNamespace(members=[human,robot]))
+        self.runtime.bot=SimpleNamespace(get_guild=lambda ident:guild,intents=SimpleNamespace(members=True))
+        await self.runtime.sync_roles()
+        self.client.call.assert_not_awaited();self.assertFalse(self.runtime.roles_synced)
+        guild.chunked=True
+        await self.runtime.sync_roles()
+        self.client.call.assert_awaited_once_with('roles',users=[10])
+        self.assertTrue(self.runtime.roles_synced)
+        self.runtime.bot=self.bot
+    async def test_applicant_without_a_channel_is_messaged_directly(self):
+        member=SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=555)))
+        queue=SimpleNamespace(id=100,send=AsyncMock(),guild=SimpleNamespace(get_member=lambda ident:member))
+        self.runtime.validate_channels=AsyncMock(return_value=(queue,SimpleNamespace(id=200,send=AsyncMock())))
+        self.runtime.app_channel=AsyncMock()
+        t=dict(id=3,status='availability',applicant=1,channel=None,board='normal',owner=None,duration=3600,deadline=2,start=None,end=None,windows='[]',outcome=None,card=None)
+        context={'trial':t,'job':dict(id=9,trial=3,kind='application',data=json.dumps({'event':'availability'}))}
+        self.assertEqual(await self.runtime.deliver(context),(555,None))
+        self.runtime.app_channel.assert_not_awaited();queue.send.assert_not_awaited()
+        embed=member.send.call_args.kwargs['embed']
+        self.assertIn('/trial status number:3',embed.description)
+        self.assertNotIn('view',member.send.call_args.kwargs)
+    async def test_board_membership_commands_follow_the_role(self):
+        board=next(c for c in self.bot.pending_application_commands if c.name=='board')
+        names={c.name for c in board.subcommands}
+        self.assertIn('capacity',names);self.assertFalse(names&{'approve','remove'})
     async def test_private_channel_validation_fails_closed(self):
         channel=MagicMock(spec=discord.TextChannel)
         everyone=SimpleNamespace(id=1,permissions=SimpleNamespace(administrator=False),is_default=lambda:True,is_bot_managed=lambda:False)

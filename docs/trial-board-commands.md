@@ -1,6 +1,6 @@
 # Trial board command reference
 
-These are the 13 commands added by the trial-board update. Existing Stabilibot
+These are the 12 commands added by the trial-board update. Existing Stabilibot
 commands are outside this reference. The paired backend owns storage and authorization. Neither feature is deployed or enabled.
 The backend must be reachable; lost HTTP responses are not blindly retried.
 
@@ -13,8 +13,9 @@ them. Commands that change a trial can also queue channel messages as described.
 
 - **Staff:** people holding a configured staff role. Administrator alone is not
   treated as a configured staff role by this feature.
-- **Approved volunteers:** people approved through `/board approve` who also hold
-  a configured volunteer role. Being approved does not itself grant that role.
+- **Board members:** anyone holding the configured trial board role. Staff add or
+  remove someone by changing that role in Discord; the bot reports the change to
+  the backend. There is no separate approval command.
 - **Applicants:** can access their own trial and its applicant buttons.
 
 All commands require the configured server and valid private queue/feedback channel
@@ -26,39 +27,38 @@ already in-flight Discord send may finish.
 
 ## Staff commands
 
-### `/board approve`
+### `/board capacity`
 
-Approve a volunteer in the backend, or update an existing volunteer's route/capacity.
+Set how many trials a board member can hold at once, and their route.
 
-- `member` — required; the person being approved, not a bot account.
-- `route` — optional; `normal` (default) or `efficient`.
+- `member` — required; must already hold the trial board role.
 - `capacity` — optional; 1–5 concurrent proposed/booked/awaiting-review trials,
   default `2`.
+- `route` — optional; `normal` (default) or `efficient`.
 
-Example: `/board approve member:@Volunteer route:normal capacity:2`
+Example: `/board capacity member:@Volunteer capacity:3`
 
-Staff must also grant the configured volunteer role manually. A newly approved
-volunteer must use `/board availability` to opt in. Reapproving an existing record
-updates its approval, route and capacity without clearing its saved availability
-or changing its opt-in state. With the default shared pool, route does not restrict
-matching. It does not impose raid qualifications or calculate eligibility.
+New role holders start at capacity 2 on the normal route, so this command is only
+needed to change that. With the default shared pool, route does not restrict
+matching.
 
-### `/board remove`
+### Adding and removing board members
 
-Stop a volunteer receiving new assignments and revoke their backend approval.
+Give or take away the trial board role in Discord. Gaining the role puts the
+member on the board; they then use `/board availability` to opt in. Losing the
+role (or leaving the server) stops new assignments and opts them out. It does not
+release existing bookings: review `/trial list` and use `/trial reassign`. Saved
+availability is kept, but a returning member must opt in again.
 
-- `member` — required; the volunteer to remove.
-
-Example: `/board remove member:@Volunteer`
-
-It does not remove Discord roles or release existing bookings. Review `/trial list`
-and use `/trial reassign` for affected trials. A removed volunteer cannot submit
-feedback until approved again with the required role.
+The bot also sends the backend the full list of role holders when it starts, so
+role changes made while it was offline are picked up.
 
 ### `/trial start`
 
-Create a trial and queue an availability request in the applicant's channel, plus
-a card in the private volunteer queue.
+Create a trial by hand and queue an availability request in the applicant's
+channel, plus a card in the private volunteer queue. Normally this is not needed:
+accepting a clan application on the website starts the trial automatically. Use
+it for members accepted before the feature was enabled.
 
 - `applicant` — required; the applicant, not a bot account.
 - `application` — required; their existing private text channel in this server.

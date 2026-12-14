@@ -66,12 +66,16 @@ SQLite data, pause and plan an explicit, backed-up migration before switching.
 
 ## Workflow and commands
 
-Staff grant the volunteer Discord role and run `/board approve`. Volunteers opt
-in separately with `/board availability`, giving 1–5 dated windows and an IANA
-timezone. `/board away` stops new offers while preserving existing bookings.
+Staff grant the trial board Discord role; that alone puts someone on the board.
+The bot reports role changes to the backend as they happen and sends the full
+list of holders on startup. Volunteers opt in separately with `/board availability`,
+giving 1–5 dated windows and an IANA timezone. `/board away` stops new offers while preserving existing bookings.
 
-Staff run `/trial start` with a human applicant and their private application
-channel. The applicant supplies 2–3 suitable windows. The backend offers the trial
+A trial starts when staff accept the clan application on the website, with a
+deadline 14 days later. Its messages go to the private application channel made
+when the application was submitted; an applicant with no recorded channel gets a
+direct message pointing them at `/trial status`. `/trial start` remains for
+starting one by hand. The applicant supplies 2–3 suitable windows. The backend offers the trial
 to up to three compatible volunteers, favouring lower workload and less recently
 offered volunteers. A volunteer picks a time and the applicant confirms it.
 Reservations count towards capacity and expire within 24 hours or five minutes
@@ -79,16 +83,11 @@ before the session. Cross-trial overlaps are blocked under a PostgreSQL row lock
 
 A volunteer submits short private feedback after the scheduled start. Staff record
 an outcome with `/trial close`; the feature does not change admission/rank roles.
-See [all 13 commands and buttons](trial-board-commands.md).
+See [all 12 commands and buttons](trial-board-commands.md).
 
 The backend endpoint is `POST /trial-board/actions`. The bot passes the real
 Discord actor and current role IDs; server-side checks enforce staff, volunteer
-and participant scope. The old bot `POST /trials/start` route is removed. Existing
-website application-acceptance behavior is unchanged. `/trial start` is the full
-manual entry route; a future website integration can call the backend's domain
-service directly once an accepted application is explicitly associated with its
-private Discord channel. No webhook back into the bot or website frontend change
-is required for this manual test.
+and participant scope. The old bot `POST /trials/start` route is removed.
 
 ## Notifications, outages and restart
 
@@ -131,7 +130,8 @@ Run the paired backend's tests against an isolated PostgreSQL `*_test` database
 checks and worker takeover. See that repository's setup instructions.
 
 For the private Discord acceptance test: verify unauthorized actors cannot act;
-approve and opt in a consenting volunteer; start a synthetic trial; set overlapping
+give a consenting volunteer the role and have them opt in; remove and restore
+the role; accept a synthetic application on the website and check its trial starts; set overlapping
 windows; propose and confirm; test conflicts/rescheduling; submit feedback and
 verify staff-only visibility; restart both services and use existing buttons;
 simulate an unavailable backend and changed channel permissions; test pause and
