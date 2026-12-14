@@ -4,7 +4,7 @@ from types import SimpleNamespace
 import unittest
 from unittest.mock import AsyncMock,MagicMock
 import discord
-from trial_board_bot.bot import Config,TrialView,AvailabilityModal,build_bot,private_channel
+from trial_board_bot.bot import Config,TrialView,AvailabilityModal,FeedbackModal,build_bot,private_channel
 from trial_board_bot.client import BackendUnavailable,RuleError
 
 class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
@@ -62,6 +62,19 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         interaction.response.send_modal.assert_awaited_once();self.client.call.assert_not_awaited()
         modal=interaction.response.send_modal.call_args.args[0]
         self.assertIsInstance(modal,AvailabilityModal);self.assertEqual(modal.revision,2)
+    async def test_feedback_button_opens_modal_and_submits_to_backend(self):
+        self.runtime.guard=AsyncMock()
+        user=SimpleNamespace(id=10,roles=[SimpleNamespace(id=400)])
+        interaction=SimpleNamespace(user=user,response=SimpleNamespace(send_modal=AsyncMock()))
+        await TrialView(self.runtime,7,2,'board').handle(interaction,'feedback')
+        modal=interaction.response.send_modal.call_args.args[0]
+        self.assertIsInstance(modal,FeedbackModal);self.client.call.assert_not_awaited()
+        modal.decision.value=' Recommend ';modal.notes.value='Listened and participated well.'
+        submit=SimpleNamespace(user=user,followup=SimpleNamespace(send=AsyncMock()),
+            response=SimpleNamespace(defer=AsyncMock(),is_done=lambda:True))
+        await modal.callback(submit)
+        self.client.call.assert_awaited_once_with('feedback',user,number=7,recommendation='recommend',notes='Listened and participated well.')
+        submit.followup.send.assert_awaited_once()
     async def test_private_channel_validation_fails_closed(self):
         channel=MagicMock(spec=discord.TextChannel)
         everyone=SimpleNamespace(id=1,permissions=SimpleNamespace(administrator=False),is_default=lambda:True,is_bot_managed=lambda:False)

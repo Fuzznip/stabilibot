@@ -106,7 +106,7 @@ class AvailabilityModal(discord.ui.Modal):
 class FeedbackModal(discord.ui.Modal):
     def __init__(self, runtime, trial):
         super().__init__(title='Private staff feedback', timeout=600)
-        self.runtime, self.trial, self.revision = runtime, trial, revision
+        self.runtime, self.trial = runtime, trial
         self.decision = discord.ui.InputText(label='recommend / more_time / concern', max_length=20)
         self.notes = discord.ui.InputText(label='Communication, effort, participation and fit',
                                         style=discord.InputTextStyle.long, min_length=5,max_length=1800)

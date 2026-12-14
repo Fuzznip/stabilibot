@@ -26,7 +26,7 @@ SECS, rank or tenure requirements are added.
 
 ## Configure both services
 
-1. Deploy the paired backend code and apply its `022_add_trial_board` migration
+1. Deploy the paired backend code and apply its `024_add_trial_board` migration
    using the backend's normal `flask db upgrade` process. Do not run migrations on
    a production database while merely testing. Backend setup: see its
    `docs/trial-board.md`.
