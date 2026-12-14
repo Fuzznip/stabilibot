@@ -1,0 +1,346 @@
+"""Join gate: new members get the Unverified role until they verify.
+
+Everything is derived from Discord state (roles, join dates, channel topics), so
+nothing is lost on restart and no database is involved. The gate is inert until
+a role named VERIFY_UNVERIFIED_ROLE exists in the guild.
+"""
+import asyncio
+import os
+import re
+from datetime import timedelta
+
+import aiohttp
+import discord
+from discord.ext import commands, tasks
+from dotenv import load_dotenv
+
+load_dotenv()
+
+GUILD_ID = int(os.getenv("GUILD_ID", "0"))
+UNVERIFIED_ROLE = os.getenv("VERIFY_UNVERIFIED_ROLE", "Unverified")
+GUEST_ROLE = os.getenv("VERIFY_GUEST_ROLE", "Guest")
+APPLICANT_ROLE = os.getenv("VERIFY_APPLICANT_ROLE", "Applicant")
+LOG_CHANNEL_ID = int(os.getenv("VERIFY_LOG_CHANNEL_ID") or 0)
+VOUCH_TIMEOUT_HOURS = float(os.getenv("VERIFY_VOUCH_TIMEOUT_HOURS") or 24)
+# 0 disables the auto-kick.
+KICK_AFTER_HOURS = float(os.getenv("VERIFY_KICK_AFTER_HOURS") or 48)
+
+RSN_PATTERN = re.compile(r"[A-Za-z0-9 _-]{1,12}")
+HISCORES_URL = "https://secure.runescape.com/m=hiscore_oldschool/index_lite.ws"
+HISCORES_ATTEMPTS = 4
+HISCORES_RETRY_DELAY = 1.5
+TOPIC_PATTERN = re.compile(r"^verify-vouch newcomer=(\d+) friend=(\d+)$")
+
+
+def valid_rsn(text: str) -> bool:
+    return bool(RSN_PATTERN.fullmatch(text)) and bool(text.strip())
+
+
+async def on_hiscores(rsn: str):
+    """True if the name is on the OSRS hiscores, False if not, None if the lookup failed."""
+    timeout = aiohttp.ClientTimeout(total=8)
+    async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "stabilibot"}) as session:
+        # The endpoint intermittently answers 502 for names that exist, so retry.
+        for attempt in range(HISCORES_ATTEMPTS):
+            if attempt:
+                await asyncio.sleep(HISCORES_RETRY_DELAY)
+            try:
+                async with session.get(HISCORES_URL, params={"player": rsn}) as response:
+                    if response.status == 200:
+                        return True
+                    if response.status == 404:
+                        return False
+            except (aiohttp.ClientError, asyncio.TimeoutError):
+                pass
+    return None
+
+
+def vouch_topic(newcomer_id: int, friend_id: int) -> str:
+    return f"verify-vouch newcomer={newcomer_id} friend={friend_id}"
+
+
+def parse_vouch_topic(topic):
+    """Return (newcomer_id, friend_id) for a vouch channel, else None."""
+    match = TOPIC_PATTERN.match(topic or "")
+    return (int(match.group(1)), int(match.group(2))) if match else None
+
+
+def get_role(guild, name):
+    return discord.utils.get(guild.roles, name=name)
+
+
+def vouch_problem(newcomer, friend, unverified):
+    """Why `friend` cannot vouch for `newcomer`, or None if they can."""
+    if not isinstance(friend, discord.Member):
+        return "That person is not in this server."
+    if friend.id == newcomer.id:
+        return "You can't pick yourself."
+    if friend.bot:
+        return "You can't pick a bot."
+    if unverified in friend.roles:
+        return "That person hasn't been verified yet, so they can't vouch for you."
+    return None
+
+
+def find_vouch_channel(guild, newcomer_id):
+    for channel in guild.text_channels:
+        parsed = parse_vouch_topic(channel.topic)
+        if parsed and parsed[0] == newcomer_id:
+            return channel
+    return None
+
+
+async def log(guild, text):
+    channel = guild.get_channel(LOG_CHANNEL_ID) if LOG_CHANNEL_ID else None
+    if channel is None:
+        print(f"[verify] {text}")
+        return
+    try:
+        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException as error:
+        print(f"[verify] {text} (log channel failed: {error})")
+
+
+async def admit(member, role_name, reason):
+    """Swap Unverified for `role_name`. Returns False if the role is missing."""
+    guild = member.guild
+    role = get_role(guild, role_name)
+    if role is None:
+        return False
+    await member.add_roles(role, reason=reason)
+    unverified = get_role(guild, UNVERIFIED_ROLE)
+    if unverified in member.roles:
+        await member.remove_roles(unverified, reason=reason)
+    return True
+
+
+async def needs_verifying(interaction):
+    """True if the clicker is Unverified; otherwise tells them and returns False."""
+    unverified = get_role(interaction.guild, UNVERIFIED_ROLE)
+    if unverified is not None and unverified in interaction.user.roles:
+        return True
+    await interaction.response.send_message("You're already verified.", ephemeral=True)
+    return False
+
+
+class RsnModal(discord.ui.Modal):
+    def __init__(self):
+        super().__init__(title="Looking for a clan")
+        self.rsn = discord.ui.InputText(label="Your RuneScape name", min_length=1, max_length=12)
+        self.add_item(self.rsn)
+
+    async def callback(self, interaction: discord.Interaction):
+        rsn = (self.rsn.value or "").strip()
+        if not valid_rsn(rsn):
+            await interaction.response.send_message(
+                "That doesn't look like a RuneScape name. Press the button again to retry.", ephemeral=True)
+            return
+        await interaction.response.defer(ephemeral=True)
+        member = interaction.user
+        found = await on_hiscores(rsn)
+        if found is None:
+            await interaction.followup.send(
+                "Couldn't reach the hiscores to check that name. Please try again in a few minutes.", ephemeral=True)
+            await log(interaction.guild, f"Hiscores lookup failed while verifying {member.mention} (RSN `{rsn}`).")
+            return
+        if not found:
+            await interaction.followup.send(
+                f"`{rsn}` isn't on the OSRS hiscores. Check the spelling and press the button again.", ephemeral=True)
+            await log(interaction.guild, f"{member.mention} tried to verify with `{rsn}`, which isn't on the hiscores.")
+            return
+        if not await admit(member, APPLICANT_ROLE, f"Verified with RSN {rsn}"):
+            await interaction.followup.send("Verification isn't set up correctly. Please tell a staff member.", ephemeral=True)
+            await log(interaction.guild, f"Role `{APPLICANT_ROLE}` is missing; could not verify {member.mention}.")
+            return
+        await interaction.followup.send("You're verified. Welcome!", ephemeral=True)
+        await log(interaction.guild, f"{member.mention} verified as looking for a clan. RSN: `{rsn}`")
+
+
+class FriendModal(discord.ui.DesignerModal):
+    def __init__(self):
+        self.friend = discord.ui.Select(discord.ComponentType.user_select, placeholder="Search for your friend")
+        super().__init__(
+            discord.ui.Label("Who invited you?", self.friend, description="They'll be asked to confirm they know you."),
+            title="Invited by a friend",
+        )
+
+    async def callback(self, interaction: discord.Interaction):
+        guild = interaction.guild
+        newcomer = interaction.user
+        unverified = get_role(guild, UNVERIFIED_ROLE)
+        friend = self.friend.values[0] if self.friend.values else None
+        problem = vouch_problem(newcomer, friend, unverified)
+        if problem:
+            await interaction.response.send_message(f"{problem} Press the button again to retry.", ephemeral=True)
+            return
+        existing = find_vouch_channel(guild, newcomer.id)
+        if existing is not None:
+            await interaction.response.send_message(
+                f"You already have a request waiting in {existing.mention}.", ephemeral=True)
+            return
+
+        await interaction.response.defer(ephemeral=True)
+        allow = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        channel = await guild.create_text_channel(
+            f"vouch-{newcomer.name}",
+            category=interaction.channel.category,
+            topic=vouch_topic(newcomer.id, friend.id),
+            overwrites={
+                guild.default_role: discord.PermissionOverwrite(view_channel=False),
+                guild.me: discord.PermissionOverwrite(view_channel=True, send_messages=True, manage_channels=True),
+                newcomer: allow,
+                friend: allow,
+            },
+            reason=f"Vouch request from {newcomer}",
+        )
+        await channel.send(
+            f"{friend.mention}, {newcomer.mention} says you invited them to the server. Do you know them?\n"
+            f"This channel closes once you answer, or <t:{int((channel.created_at + timedelta(hours=VOUCH_TIMEOUT_HOURS)).timestamp())}:R> if you don't.",
+            view=VouchView(),
+            allowed_mentions=discord.AllowedMentions(users=[friend]),
+        )
+        await interaction.followup.send(f"Asked {friend.mention} to confirm in {channel.mention}.", ephemeral=True)
+        await log(guild, f"{newcomer.mention} asked {friend.mention} to vouch for them.")
+
+
+class VerifyPanel(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(label="I'm looking for a clan", style=discord.ButtonStyle.green, custom_id="verify:clan")
+    async def clan(self, button, interaction: discord.Interaction):
+        if await needs_verifying(interaction):
+            await interaction.response.send_modal(RsnModal())
+
+    @discord.ui.button(label="I was invited by a friend", style=discord.ButtonStyle.blurple, custom_id="verify:friend")
+    async def friend(self, button, interaction: discord.Interaction):
+        if await needs_verifying(interaction):
+            await interaction.response.send_modal(FriendModal())
+
+
+class VouchView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    async def resolve(self, interaction):
+        """Return the newcomer if the clicker may answer this request, else None."""
+        parsed = parse_vouch_topic(interaction.channel.topic)
+        if parsed is None:
+            await interaction.response.send_message("This request is no longer valid.", ephemeral=True)
+            return None
+        newcomer_id, friend_id = parsed
+        is_staff = interaction.user.guild_permissions.kick_members
+        if interaction.user.id != friend_id and not is_staff:
+            await interaction.response.send_message("Only the person who was asked can answer.", ephemeral=True)
+            return None
+        await interaction.response.defer()
+        newcomer = interaction.guild.get_member(newcomer_id)
+        if newcomer is None:
+            await interaction.channel.delete(reason="Vouch request: newcomer left")
+        return newcomer
+
+    @discord.ui.button(label="Yes, I invited them", style=discord.ButtonStyle.green, custom_id="verify:vouch:yes")
+    async def yes(self, button, interaction: discord.Interaction):
+        newcomer = await self.resolve(interaction)
+        if newcomer is None:
+            return
+        if not await admit(newcomer, GUEST_ROLE, f"Vouched for by {interaction.user}"):
+            await interaction.followup.send("Verification isn't set up correctly. Please tell a staff member.")
+            await log(interaction.guild, f"Role `{GUEST_ROLE}` is missing; could not verify {newcomer.mention}.")
+            return
+        await log(interaction.guild, f"{newcomer.mention} verified as a guest, vouched for by {interaction.user.mention}.")
+        await interaction.channel.delete(reason="Vouch request approved")
+
+    @discord.ui.button(label="No, I don't know them", style=discord.ButtonStyle.red, custom_id="verify:vouch:no")
+    async def no(self, button, interaction: discord.Interaction):
+        newcomer = await self.resolve(interaction)
+        if newcomer is None:
+            return
+        await newcomer.kick(reason=f"Vouch request declined by {interaction.user}")
+        await log(interaction.guild, f"{newcomer.mention} (`{newcomer}`) kicked: {interaction.user.mention} said they don't know them.")
+        await interaction.channel.delete(reason="Vouch request declined")
+
+
+class Verify(commands.Cog):
+    def __init__(self, bot):
+        self.bot = bot
+        self.views_added = False
+
+    @commands.Cog.listener()
+    async def on_ready(self):
+        if not self.views_added:
+            self.bot.add_view(VerifyPanel())
+            self.bot.add_view(VouchView())
+            self.views_added = True
+        if not self.sweep.is_running():
+            self.sweep.start()
+
+    def cog_unload(self):
+        self.sweep.cancel()
+
+    @commands.Cog.listener()
+    async def on_member_join(self, member: discord.Member):
+        if member.guild.id != GUILD_ID or member.bot:
+            return
+        unverified = get_role(member.guild, UNVERIFIED_ROLE)
+        if unverified is not None:
+            await member.add_roles(unverified, reason="New member")
+
+    @discord.slash_command(
+        name="verify-panel", description="Staff: post the verification buttons in this channel",
+        guild_ids=[GUILD_ID], default_member_permissions=discord.Permissions(manage_guild=True))
+    async def verify_panel(self, ctx):
+        await ctx.channel.send(
+            "**Welcome!** Pick one to get access to the server.", view=VerifyPanel())
+        await ctx.respond("Posted.", ephemeral=True)
+
+    @tasks.loop(minutes=10)
+    async def sweep(self):
+        guild = self.bot.get_guild(GUILD_ID)
+        if guild is None:
+            return
+        try:
+            await self.run_sweep(guild)
+        except Exception as error:  # keep the loop alive; one bad pass must not end the gate
+            print(f"[verify] sweep failed: {error!r}")
+
+    @sweep.before_loop
+    async def before_sweep(self):
+        await self.bot.wait_until_ready()
+
+    async def run_sweep(self, guild):
+        unverified = get_role(guild, UNVERIFIED_ROLE)
+        if unverified is None:
+            return
+        now = discord.utils.utcnow()
+
+        # Close vouch requests that timed out or whose newcomer has left.
+        for channel in guild.text_channels:
+            parsed = parse_vouch_topic(channel.topic)
+            if parsed is None:
+                continue
+            newcomer = guild.get_member(parsed[0])
+            if newcomer is None:
+                await channel.delete(reason="Vouch request: newcomer left")
+            elif now - channel.created_at > timedelta(hours=VOUCH_TIMEOUT_HOURS):
+                await channel.delete(reason="Vouch request timed out")
+                await log(guild, f"Vouch request from {newcomer.mention} to <@{parsed[1]}> timed out.")
+
+        for member in list(guild.members):
+            # Only ever act on people who joined after the gate existed, so
+            # long-standing members are never tagged or kicked by this loop.
+            if member.bot or member.joined_at is None or member.joined_at < unverified.created_at:
+                continue
+            if len(member.roles) == 1:
+                # Joined while the bot was down or the join event was missed.
+                await member.add_roles(unverified, reason="New member (missed on join)")
+            elif unverified in member.roles and KICK_AFTER_HOURS > 0 \
+                    and now - member.joined_at > timedelta(hours=KICK_AFTER_HOURS):
+                try:
+                    await member.send(
+                        f"You were removed from {guild.name} because you didn't verify within "
+                        f"{KICK_AFTER_HOURS:g} hours. You're welcome to rejoin and verify any time.")
+                except discord.HTTPException:
+                    pass
+                await member.kick(reason=f"Did not verify within {KICK_AFTER_HOURS:g} hours")
+                await log(guild, f"{member.mention} (`{member}`) kicked: did not verify within {KICK_AFTER_HOURS:g} hours.")
