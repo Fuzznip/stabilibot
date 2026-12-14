@@ -14,6 +14,8 @@ import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
+from cogs.tickets import TicketPanel, find_ticket_channel
+
 load_dotenv()
 
 GUILD_ID = int(os.getenv("GUILD_ID", "0"))
@@ -24,6 +26,8 @@ LOG_CHANNEL_ID = int(os.getenv("VERIFY_LOG_CHANNEL_ID") or 0)
 VOUCH_TIMEOUT_HOURS = float(os.getenv("VERIFY_VOUCH_TIMEOUT_HOURS") or 24)
 # 0 disables the auto-kick.
 KICK_AFTER_HOURS = float(os.getenv("VERIFY_KICK_AFTER_HOURS") or 48)
+# Total level an account needs to join the clan.
+MIN_TOTAL_LEVEL = int(os.getenv("VERIFY_MIN_TOTAL_LEVEL") or 1750)
 
 RSN_PATTERN = re.compile(r"[A-Za-z0-9 _-]{1,12}")
 HISCORES_URL = "https://secure.runescape.com/m=hiscore_oldschool/index_lite.ws"
@@ -36,8 +40,16 @@ def valid_rsn(text: str) -> bool:
     return bool(RSN_PATTERN.fullmatch(text)) and bool(text.strip())
 
 
-async def on_hiscores(rsn: str):
-    """True if the name is on the OSRS hiscores, False if not, None if the lookup failed."""
+def parse_total_level(body: str):
+    """Total level from an index_lite response (first line is `rank,level,xp` for Overall), else None."""
+    try:
+        return max(int(body.splitlines()[0].split(",")[1]), 0)
+    except (IndexError, ValueError):
+        return None
+
+
+async def hiscores_total(rsn: str):
+    """The account's total level, False if the name is not on the OSRS hiscores, None if the lookup failed."""
     timeout = aiohttp.ClientTimeout(total=8)
     async with aiohttp.ClientSession(timeout=timeout, headers={"User-Agent": "stabilibot"}) as session:
         # The endpoint intermittently answers 502 for names that exist, so retry.
@@ -47,12 +59,22 @@ async def on_hiscores(rsn: str):
             try:
                 async with session.get(HISCORES_URL, params={"player": rsn}) as response:
                     if response.status == 200:
-                        return True
+                        return parse_total_level(await response.text())
                     if response.status == 404:
                         return False
             except (aiohttp.ClientError, asyncio.TimeoutError):
                 pass
     return None
+
+
+async def set_nickname(member, rsn):
+    """Set the member's nickname to their RSN. Returns False if Discord refused."""
+    try:
+        await member.edit(nick=rsn, reason="Verified RSN")
+        return True
+    except discord.HTTPException:
+        # Forbidden for the server owner and anyone above the bot's top role.
+        return False
 
 
 def vouch_topic(newcomer_id: int, friend_id: int) -> str:
@@ -137,23 +159,36 @@ class RsnModal(discord.ui.Modal):
             return
         await interaction.response.defer(ephemeral=True)
         member = interaction.user
-        found = await on_hiscores(rsn)
-        if found is None:
+        total = await hiscores_total(rsn)
+        if total is None:
             await interaction.followup.send(
-                "Couldn't reach the hiscores to check that name. Please try again in a few minutes.", ephemeral=True)
+                "Couldn't reach the hiscores to check that name. Try again in a few minutes, "
+                "or open a ticket and a staff member will verify you.", view=TicketPanel(), ephemeral=True)
             await log(interaction.guild, f"Hiscores lookup failed while verifying {member.mention} (RSN `{rsn}`).")
             return
-        if not found:
+        if total is False:
             await interaction.followup.send(
-                f"`{rsn}` isn't on the OSRS hiscores. Check the spelling and press the button again.", ephemeral=True)
+                f"`{rsn}` couldn't be found on the OSRS hiscores. Please reach out to a staff member "
+                "by opening a ticket below.", view=TicketPanel(), ephemeral=True)
             await log(interaction.guild, f"{member.mention} tried to verify with `{rsn}`, which isn't on the hiscores.")
             return
         if not await admit(member, APPLICANT_ROLE, f"Verified with RSN {rsn}"):
             await interaction.followup.send("Verification isn't set up correctly. Please tell a staff member.", ephemeral=True)
             await log(interaction.guild, f"Role `{APPLICANT_ROLE}` is missing; could not verify {member.mention}.")
             return
-        await interaction.followup.send("You're verified. Welcome!", ephemeral=True)
-        await log(interaction.guild, f"{member.mention} verified as looking for a clan. RSN: `{rsn}`")
+        renamed = await set_nickname(member, rsn)
+        nickname_note = f" Your nickname is now `{rsn}`." if renamed else ""
+        if total < MIN_TOTAL_LEVEL:
+            await interaction.followup.send(
+                f"You're verified.{nickname_note} However, `{rsn}` has a total level of {total}, and the clan "
+                f"needs {MIN_TOTAL_LEVEL} to join, so you don't meet the minimum requirements yet.", ephemeral=True)
+        else:
+            await interaction.followup.send(f"You're verified. Welcome!{nickname_note}", ephemeral=True)
+        await log(
+            interaction.guild,
+            f"{member.mention} verified as looking for a clan. RSN: `{rsn}`, total level {total}"
+            + ("" if total >= MIN_TOTAL_LEVEL else f" (below the {MIN_TOTAL_LEVEL} requirement)")
+            + ("" if renamed else ". Could not set their nickname"))
 
 
 class FriendModal(discord.ui.DesignerModal):
@@ -336,6 +371,8 @@ class Verify(commands.Cog):
                 await member.add_roles(unverified, reason="New member (missed on join)")
             elif unverified in member.roles and KICK_AFTER_HOURS > 0 \
                     and now - member.joined_at > timedelta(hours=KICK_AFTER_HOURS):
+                if find_ticket_channel(guild, member.id) is not None:
+                    continue  # waiting on staff, not idle
                 try:
                     await member.send(
                         f"You were removed from {guild.name} because you didn't verify within "
