@@ -371,20 +371,18 @@ class Runtime(commands.Cog, name='TrialBoard'):
         else:
             # Everything the trialist sees. Without a channel it goes by direct message.
             text,grant,revoke=None,None,None
+            # People are named inside the embed only; a second line of pings above it is noise.
             if kind=='welcome':
-                mentions=[trialist]
                 text=(f"Welcome to your trial, <@{trialist}>! It runs until {stamp(t['deadline'],'D')}. "
                       'Trial board volunteers will introduce themselves here, and you can sort out a good time to play together in this channel.')
             elif kind=='assigned':
                 grant=data['user']
-                mentions=[trialist,grant]
                 text=f"<@{grant}> will be one of your trial board volunteers. Say hello and work out a time that suits you both."
             elif kind=='left':
                 revoke=data['user']
                 text=f"<@{revoke}> is no longer one of your trial board volunteers."
             else:
-                mentions=[trialist,*volunteers]
-                text={
+                text=mention([trialist,*volunteers])+' '+{
                     'quiet':'It has been quiet here for a few days. Have you found a time to play together?',
                     'week':('No vouches on this trial yet. If you have not played together, now is a good time to arrange it. '
                             'Volunteers: once you have, leave a vouch with `/trial vouch` or on the website.'),

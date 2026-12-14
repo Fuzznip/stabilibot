@@ -122,15 +122,15 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_welcome_goes_to_the_trial_channel(self):
         self.assertEqual(await self.deliver('welcome'), (555, 151))
         content, text, pinged = self.said(self.channel)
-        self.assertEqual((content, pinged), ('<@1>', [1]))
-        self.assertIn('Welcome to your trial', text)
+        self.assertEqual((content, pinged), (None, []))            # named in the embed, no ping line above it
+        self.assertIn('Welcome to your trial, <@1>', text)
         self.assertIn(151, self.runtime.channels)   # now watched for conversation
 
     async def test_volunteer_is_announced_and_let_into_the_channel(self):
         await self.deliver('assigned', user=10)
         content, text, pinged = self.said(self.channel)
         self.assertEqual(text, '<@10> will be one of your trial board volunteers. Say hello and work out a time that suits you both.')
-        self.assertEqual(pinged, [1, 10])
+        self.assertEqual((content, pinged), (None, []))
         granted, = self.channel.set_permissions.call_args.args
         self.assertEqual(granted.id, 10)
         self.assertEqual(self.channel.set_permissions.call_args.kwargs,
@@ -151,11 +151,11 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     # ---- reminders
 
-    async def test_quiet_reminder_pings_trialist_and_volunteers(self):
+    async def test_quiet_reminder_names_trialist_and_volunteers(self):
         await self.deliver('nudge', t=trial(volunteers=[10, 11]), event='quiet', dest='trial')
         content, text, pinged = self.said(self.channel)
-        self.assertEqual(pinged, [1, 10, 11])
-        self.assertIn('quiet here', text)
+        self.assertEqual((content, pinged), (None, []))
+        self.assertTrue(text.startswith('<@1> <@10> <@11> It has been quiet here'))
 
     async def test_quiet_reminder_is_dropped_if_people_talked_while_the_bot_was_away(self):
         recent = SimpleNamespace(author=SimpleNamespace(bot=False), created_at=datetime.fromtimestamp(time.time() - 3600, timezone.utc))
@@ -185,7 +185,8 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.deliver('nudge', event='week', dest='trial'))[0], 555)
         content, text, pinged = self.said(self.channel)
         self.assertIn('No vouches on this trial yet', text)
-        self.assertEqual(pinged, [1, 10])
+        self.assertEqual((content, pinged), (None, []))
+        self.assertTrue(text.startswith('<@1> <@10> '))
         self.assertFalse(self.channel.send.call_args.kwargs['allowed_mentions'].roles)
         self.queue.send.assert_not_awaited()
 
