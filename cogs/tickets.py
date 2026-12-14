@@ -13,7 +13,7 @@ from dotenv import load_dotenv
 load_dotenv()
 
 GUILD_ID = int(os.getenv("GUILD_ID", "0"))
-STAFF_ROLE = os.getenv("TICKET_STAFF_ROLE", "Staff")
+STAFF_ROLE = os.getenv("STAFF_ROLE_NAME", "Staff")  # same role cogs/staff_sync.py uses
 LOG_CHANNEL_ID = int(os.getenv("VERIFY_LOG_CHANNEL_ID") or 0)
 
 TOPIC_PATTERN = re.compile(r"^staff-ticket opener=(\d+)$")

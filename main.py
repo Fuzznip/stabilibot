@@ -28,8 +28,10 @@ from cogs.event_mod import EventMod
 from cogs.event_user import EventUser
 from cogs.register_alt import RegisterAlt
 from cogs.guess import Guess
+from cogs.staff_sync import StaffSync
 from cogs.verify import Verify
 from cogs.tickets import Tickets
+from cogs.checkin import Checkin
 from cogs.trial_board import setup as setup_trial_board
 
 class Stabilibot(commands.Bot):
@@ -64,8 +66,10 @@ bot.add_cog(EventMod(bot))
 bot.add_cog(EventUser(bot))
 bot.add_cog(RegisterAlt(bot))
 bot.add_cog(Guess(bot))
+bot.add_cog(StaffSync(bot))
 bot.add_cog(Verify(bot))
 bot.add_cog(Tickets(bot))
+bot.add_cog(Checkin(bot))
 setup_trial_board(bot)
 
 bot.run(os.getenv("TOKEN"))
