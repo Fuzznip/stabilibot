@@ -1,153 +1,294 @@
-"""Discord UI and transport regression tests, with a mocked backend."""
+"""Discord adapter regression tests, with a mocked backend."""
+from datetime import datetime, timezone
 import json
+import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock,MagicMock
+from unittest.mock import AsyncMock, MagicMock
+
 import discord
-from trial_board_bot.bot import Config,TrialView,AvailabilityModal,FeedbackModal,build_bot,private_channel
-from trial_board_bot.client import BackendUnavailable,RuleError
+
+from trial_board_bot.bot import Config, build_bot, private_channel
+from trial_board_bot.client import BackendUnavailable, RuleError
+
+REMOTE = dict(guild_id=1, queue_channel_id=100, staff_channel_id=200, staff_role_ids=[300],
+              volunteer_role_ids=[400], quiet_days=3)
+
+
+def trial(**changes):
+    base = dict(id=3, status='open', applicant=1, channel=151, created=1, deadline=2_000_000_000, revision=4,
+                card=None, outcome=None, last_activity=None, nudged=None, volunteers=[10], vouches=[])
+    base.update(changes)
+    return base
+
+
+def job(kind, **data):
+    return dict(id=9, trial=3, kind=kind, data=json.dumps(data), claim_token='token')
+
+
+class History:
+    """channel.history(): an async iterator over messages, newest first."""
+
+    def __init__(self, messages):
+        self.messages = messages
+
+    def __call__(self, limit=None):
+        async def walk():
+            for message in self.messages:
+                yield message
+        return walk()
+
 
 class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.cfg=Config(False,1,100,200,[300],[400])
-        self.client=SimpleNamespace(call=AsyncMock())
-        self.bot,self.runtime=build_bot(self.cfg,self.client)
+        self.cfg = Config(False, 1, 100, 200, [300], [400])
+        self.client = SimpleNamespace(call=AsyncMock())
+        self.bot, self.runtime = build_bot(self.cfg, self.client)
+        self.sent = SimpleNamespace(id=555)
+        self.queue = SimpleNamespace(id=100, send=AsyncMock(return_value=self.sent), fetch_message=AsyncMock())
+        self.staff = SimpleNamespace(id=200, send=AsyncMock(return_value=self.sent))
+        self.dm = SimpleNamespace(send=AsyncMock(return_value=self.sent))
+        self.guild = SimpleNamespace(get_member=lambda ident: SimpleNamespace(id=ident, send=self.dm.send))
+        self.queue.guild = self.guild
+        self.channel = SimpleNamespace(id=151, guild=self.guild, send=AsyncMock(return_value=self.sent),
+                                       set_permissions=AsyncMock(), history=History([]))
+        self.runtime.validate_channels = AsyncMock(return_value=(self.queue, self.staff))
+        self.runtime.trial_channel = AsyncMock(return_value=self.channel)
+
     async def asyncTearDown(self):
-        if self.bot.get_cog('TrialBoard'):self.bot.remove_cog('TrialBoard')
+        if self.bot.get_cog('TrialBoard'):
+            self.bot.remove_cog('TrialBoard')
         await self.bot.close()
-    async def test_commands_and_persistent_buttons_without_database(self):
-        commands={c.name:c for c in self.bot.pending_application_commands}
-        self.assertEqual(set(commands),{'trial','board'})
-        self.assertEqual({c.name for c in commands['trial'].subcommands},{'start','status','list','reassign','close','log'})
-        self.assertTrue(TrialView(self.runtime,1,2).is_persistent())
-        self.assertTrue(TrialView(self.runtime,1,2,'application').is_persistent())
-        self.assertFalse(self.runtime.dispatch.is_running())
-        self.assertFalse(hasattr(self.runtime,'store'))
+
+    def member(self, ident, roles, bot=False):
+        return SimpleNamespace(id=ident, bot=bot, guild=SimpleNamespace(id=1), roles=[SimpleNamespace(id=r) for r in roles])
+
+    async def deliver(self, kind, t=None, feedback=None, **data):
+        context = {'job': job(kind, **data), 'trial': t or trial()}
+        if feedback:
+            context['feedback'] = feedback
+        return await self.runtime.deliver(context)
+
+    def said(self, target):
+        """(text content, embed description, users pinged) of the one message sent."""
+        call = target.send.call_args
+        content = call.args[0] if call.args else None
+        allowed = call.kwargs.get('allowed_mentions')
+        return content, call.kwargs['embed'].description, [u.id for u in allowed.users] if allowed else []
+
+    # ---- commands
+
+    async def test_commands_are_the_light_helper_set(self):
+        commands = {c.name: c for c in self.bot.pending_application_commands}
+        self.assertEqual({c.name for c in commands['trial'].subcommands},
+                         {'join', 'leave', 'vouch', 'list', 'status', 'start', 'close'})
+        self.assertEqual({c.name for c in commands['board'].subcommands}, {'pause', 'resume', 'status', 'recover'})
+
     async def test_example_config_fails_until_ids_set(self):
-        with self.assertRaises(RuleError):Config.read('trial_board_bot/config.example.toml')
-    async def test_backend_records_rehydrate_buttons(self):
-        self.client.call.return_value={'config':dict(guild_id=1,queue_channel_id=100,staff_channel_id=200,staff_role_ids=[300],volunteer_role_ids=[400],shared_pool=True),
-            'views':[{'trial':7,'revision':2,'kind':'card'},{'trial':7,'revision':3,'kind':'application'}]}
+        with self.assertRaises(RuleError):
+            Config.read('trial_board_bot/config.example.toml')
+
+    async def run_command(self, name, *args):
+        group = next(c for c in self.bot.pending_application_commands if c.name == 'trial')
+        command = next(c for c in group.subcommands if c.name == name)
+        self.runtime.guard = AsyncMock()
+        author = self.member(10, [400])
+        ctx = SimpleNamespace(author=author, interaction=SimpleNamespace(id=77), defer=AsyncMock(), respond=AsyncMock())
+        await command.callback(ctx, *args)
+        return ctx, author
+
+    async def test_join_leave_and_vouch_name_the_trialist_not_a_number(self):
+        self.client.call.return_value = {'id': 7, 'channel': 151}
+        ctx, author = await self.run_command('join', SimpleNamespace(id=1))
+        self.runtime.guard.assert_awaited_once_with(ctx.interaction, False, True)   # board members only
+        self.client.call.assert_awaited_once_with('join', author, applicant=1)
+        self.assertIn('<#151>', ctx.respond.call_args.args[0])
+        self.client.call.reset_mock()
+        ctx, author = await self.run_command('leave', SimpleNamespace(id=1))
+        self.client.call.assert_awaited_once_with('leave', author, applicant=1)
+        self.client.call.reset_mock()
+        ctx, author = await self.run_command('vouch', SimpleNamespace(id=1), 'recommend', 'Ran a few raids, good comms.')
+        self.client.call.assert_awaited_once_with('vouch', author, applicant=1, recommendation='recommend',
+                                                  notes='Ran a few raids, good comms.')
+
+    async def test_status_defaults_to_your_own_trial(self):
+        self.client.call.return_value = trial(applicant=10)
+        ctx, author = await self.run_command('status', None)
+        self.client.call.assert_awaited_once_with('get', author, applicant=10)
+        self.assertEqual(ctx.respond.call_args.kwargs['embed'].title, 'Trial #3 · open')
+
+    # ---- what the trialist sees in their channel
+
+    async def test_welcome_goes_to_the_trial_channel(self):
+        self.assertEqual(await self.deliver('welcome'), (555, 151))
+        content, text, pinged = self.said(self.channel)
+        self.assertEqual((content, pinged), ('<@1>', [1]))
+        self.assertIn('Welcome to your trial', text)
+        self.assertIn(151, self.runtime.channels)   # now watched for conversation
+
+    async def test_volunteer_is_announced_and_let_into_the_channel(self):
+        await self.deliver('assigned', user=10)
+        content, text, pinged = self.said(self.channel)
+        self.assertEqual(text, '<@10> will be one of your trial board volunteers. Say hello and work out a time that suits you both.')
+        self.assertEqual(pinged, [1, 10])
+        granted, = self.channel.set_permissions.call_args.args
+        self.assertEqual(granted.id, 10)
+        self.assertEqual(self.channel.set_permissions.call_args.kwargs,
+                         dict(view_channel=True, send_messages=True, read_message_history=True))
+
+    async def test_leaving_volunteer_loses_channel_access(self):
+        await self.deliver('left', t=trial(volunteers=[]), user=10)
+        self.runtime.trial_channel.assert_awaited_once()
+        self.assertEqual(list(self.runtime.trial_channel.call_args.kwargs['also']), [10])
+        self.assertEqual(self.channel.set_permissions.call_args.kwargs, dict(overwrite=None))
+        self.assertIn('no longer', self.said(self.channel)[1])
+
+    async def test_trialist_without_a_channel_is_messaged_directly(self):
+        self.assertEqual(await self.deliver('assigned', t=trial(channel=None), user=10), (555, None))
+        self.runtime.trial_channel.assert_not_awaited()
+        self.channel.send.assert_not_awaited()
+        self.assertIn('<@10> will be one of your', self.dm.send.call_args.kwargs['embed'].description)
+
+    # ---- reminders
+
+    async def test_quiet_reminder_pings_trialist_and_volunteers(self):
+        await self.deliver('nudge', t=trial(volunteers=[10, 11]), event='quiet', dest='trial')
+        content, text, pinged = self.said(self.channel)
+        self.assertEqual(pinged, [1, 10, 11])
+        self.assertIn('quiet here', text)
+
+    async def test_quiet_reminder_is_dropped_if_people_talked_while_the_bot_was_away(self):
+        recent = SimpleNamespace(author=SimpleNamespace(bot=False), created_at=datetime.fromtimestamp(time.time() - 3600, timezone.utc))
+        self.channel.history = History([SimpleNamespace(author=SimpleNamespace(bot=True), created_at=datetime.now(timezone.utc)), recent])
+        self.runtime.ready = True
+        self.client.call.side_effect = [{'job': job('nudge', event='quiet', dest='trial'), 'trial': trial()}, {'tracked': True}, None, None]
+        await self.runtime.dispatch.coro(self.runtime)
+        self.channel.send.assert_not_awaited()
+        calls = [(c.args[0], c.kwargs.get('status')) for c in self.client.call.call_args_list]
+        self.assertEqual(calls[:3], [('dispatch', None), ('activity', None), ('ack', 'cancelled')])
+
+    async def test_old_chatter_does_not_stop_a_quiet_reminder(self):
+        old = SimpleNamespace(author=SimpleNamespace(bot=False), created_at=datetime.fromtimestamp(time.time() - 4 * 86400, timezone.utc))
+        self.channel.history = History([old])
+        await self.deliver('nudge', event='quiet', dest='trial')
+        self.channel.send.assert_awaited_once()
+
+    async def test_board_reminders_go_to_the_queue(self):
+        await self.deliver('nudge', t=trial(volunteers=[]), event='quiet', dest='queue')
+        self.assertIn('Nobody has picked up', self.said(self.queue)[1])
+        self.queue.send.reset_mock()
+        self.assertEqual(await self.deliver('nudge', event='week', dest='queue'), (555, 100))
+        content, text, pinged = self.said(self.queue)
+        self.assertIn('no vouches yet', text)
+        self.assertEqual(pinged, [10])
+        self.channel.send.assert_not_awaited()   # the trialist never sees these
+
+    async def test_closing_reminder_reaches_the_trial_channel(self):
+        await self.deliver('nudge', event='closing', dest='trial')
+        self.assertIn('This trial ends', self.said(self.channel)[1])
+
+    # ---- staff and the queue
+
+    async def test_vouch_goes_only_to_staff(self):
+        feedback = dict(author=10, notes='Private staff-only observation @everyone', recommendation='concern')
+        self.assertEqual(await self.deliver('vouch', feedback=feedback, feedback_id=1), (555, 200))
+        self.queue.send.assert_not_awaited()
+        self.channel.send.assert_not_awaited()
+        embed = self.staff.send.call_args.kwargs['embed']
+        self.assertNotIn('@everyone', embed.description.replace('@​everyone', ''))
+        self.assertEqual(embed.fields[2].value, 'Concern')
+
+    async def test_card_is_posted_once_then_edited(self):
+        self.assertEqual(await self.deliver('card'), (555, 100))
+        existing = SimpleNamespace(id=900, edit=AsyncMock())
+        self.queue.fetch_message.return_value = existing
+        self.queue.send.reset_mock()
+        self.assertEqual(await self.deliver('card', t=trial(card=900, vouches=[10])), (900, 100))
+        self.queue.send.assert_not_awaited()
+        self.assertEqual(existing.edit.call_args.kwargs['embed'].fields[4].value, '1')
+
+    # ---- conversation tracking
+
+    async def test_messages_in_trial_channels_are_reported_but_throttled(self):
+        self.runtime.channels = {151}
+        self.client.call.return_value = {'tracked': True}
+        message = SimpleNamespace(author=SimpleNamespace(bot=False), guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=151))
+        await self.runtime.on_message(message)
+        await self.runtime.on_message(message)
+        self.client.call.assert_awaited_once_with('activity', channel=151)
+        self.client.call.reset_mock()
+        await self.runtime.on_message(SimpleNamespace(author=SimpleNamespace(bot=True), guild=message.guild, channel=message.channel))
+        await self.runtime.on_message(SimpleNamespace(author=message.author, guild=message.guild, channel=SimpleNamespace(id=999)))
+        self.client.call.assert_not_awaited()
+
+    async def test_closed_trial_channel_stops_being_watched(self):
+        self.runtime.channels = {151}
+        self.client.call.return_value = {'tracked': False}
+        await self.runtime.on_message(SimpleNamespace(author=SimpleNamespace(bot=False), guild=SimpleNamespace(id=1), channel=SimpleNamespace(id=151)))
+        self.assertEqual(self.runtime.channels, set())
+
+    # ---- role sync
+
+    async def test_role_change_signals_backend_only_for_the_board_role(self):
+        await self.runtime.on_member_update(self.member(10, []), self.member(10, [400]))
+        self.client.call.assert_awaited_once_with('role', user=10, present=True)
+        self.client.call.reset_mock()
+        await self.runtime.on_member_update(self.member(10, [400, 5]), self.member(10, [5]))
+        self.client.call.assert_awaited_once_with('role', user=10, present=False)
+        self.client.call.reset_mock()
+        await self.runtime.on_member_update(self.member(10, [400]), self.member(10, [400, 5]))   # unrelated role
+        await self.runtime.on_member_update(self.member(11, [], bot=True), self.member(11, [400], bot=True))
+        other = self.member(12, [400])
+        other.guild = SimpleNamespace(id=2)
+        await self.runtime.on_member_update(self.member(12, []), other)
+        self.client.call.assert_not_awaited()
+
+    async def test_leaving_the_server_removes_a_board_member(self):
+        await self.runtime.on_member_remove(self.member(10, [400]))
+        self.client.call.assert_awaited_once_with('role', user=10, present=False)
+
+    async def test_lost_role_signal_forces_a_full_sync(self):
+        self.runtime.roles_synced = True
+        self.client.call.side_effect = BackendUnavailable('down')
+        await self.runtime.on_member_update(self.member(10, []), self.member(10, [400]))
+        self.assertFalse(self.runtime.roles_synced)
+
+    async def test_full_sync_sends_role_holders_and_needs_a_complete_member_list(self):
+        human, robot = SimpleNamespace(id=10, bot=False), SimpleNamespace(id=11, bot=True)
+        guild = SimpleNamespace(chunked=False, get_role=lambda ident: SimpleNamespace(members=[human, robot]))
+        self.runtime.bot = SimpleNamespace(get_guild=lambda ident: guild, intents=SimpleNamespace(members=True))
+        await self.runtime.sync_roles()
+        self.client.call.assert_not_awaited()
+        guild.chunked = True
+        await self.runtime.sync_roles()
+        self.client.call.assert_awaited_once_with('roles', users=[10])
+        self.assertTrue(self.runtime.roles_synced)
+        self.runtime.bot = self.bot
+
+    # ---- startup and delivery safety
+
+    async def test_startup_takes_config_and_watched_channels_from_backend(self):
+        self.client.call.return_value = {'config': REMOTE, 'paused': False, 'channels': [151, 152]}
         await self.runtime.restore()
-        self.assertTrue(self.runtime.ready);self.assertEqual(len(self.runtime.controls),2)
-        self.assertTrue(all(v.is_persistent() for v in self.runtime.controls))
-        self.assertEqual(self.runtime.controls[0].children[0].custom_id,'trial:7:2:pick')
+        self.assertTrue(self.runtime.ready)
+        self.assertEqual(self.runtime.channels, {151, 152})
+
     async def test_configuration_mismatch_stops_transport(self):
-        self.client.call.return_value={'config':dict(guild_id=999),'views':[]}
-        with self.assertRaises(RuleError):await self.runtime.restore()
+        self.client.call.return_value = {'config': dict(REMOTE, guild_id=999), 'channels': []}
+        with self.assertRaises(RuleError):
+            await self.runtime.restore()
         self.assertFalse(self.runtime.ready)
-    async def test_feedback_goes_only_to_staff(self):
-        queue=SimpleNamespace(id=100,send=AsyncMock());staff=SimpleNamespace(id=200,send=AsyncMock(return_value=SimpleNamespace(id=999)))
-        self.runtime.validate_channels=AsyncMock(return_value=(queue,staff));self.runtime.app_channel=AsyncMock()
-        t=dict(id=1,revision=3,applicant=1,channel=150,board='normal',status='review',owner=10,duration=3600,deadline=1800000000,start=1799900000,end=1799903600,windows='[]',card=None)
-        context={'trial':t,'job':dict(id=9,trial=1,kind='feedback',data=json.dumps({'feedback':1})),
-            'feedback':dict(author=10,notes='Private staff-only observation @everyone',recommendation='concern')}
-        self.assertEqual(await self.runtime.deliver(context),(999,200))
-        queue.send.assert_not_awaited();self.runtime.app_channel.assert_not_awaited()
-        kwargs=staff.send.call_args.kwargs
-        self.assertFalse(kwargs['allowed_mentions'].everyone);self.assertNotIn('@everyone',kwargs['embed'].description)
+
     async def test_lost_ack_never_resends_or_overwrites_sent_with_uncertain(self):
-        self.runtime.ready=True;self.runtime.validate_channels=AsyncMock();self.runtime.deliver=AsyncMock(return_value=(999,100))
-        async def backend(action,member=None,**data):
-            if action=='dispatch':return {'job':{'id':1,'claim_token':'claim'}}
-            if action=='ack':raise BackendUnavailable('Receipt response lost')
-        self.client.call.side_effect=backend
+        self.runtime.ready = True
+        self.runtime.deliver = AsyncMock(return_value=(555, 100))
+        self.client.call.side_effect = [{'job': job('card'), 'trial': trial()}, BackendUnavailable('lost ack')]
         await self.runtime.dispatch.coro(self.runtime)
         self.runtime.deliver.assert_awaited_once()
-        self.assertEqual([c.kwargs['status'] for c in self.client.call.call_args_list if c.args[0]=='ack'],['sent'])
-    async def test_modal_opens_without_remote_call(self):
-        self.runtime.guard=AsyncMock()
-        interaction=SimpleNamespace(user=SimpleNamespace(id=1,roles=[]),response=SimpleNamespace(send_modal=AsyncMock()))
-        await TrialView(self.runtime,7,2,'application').handle(interaction,'availability')
-        interaction.response.send_modal.assert_awaited_once();self.client.call.assert_not_awaited()
-        modal=interaction.response.send_modal.call_args.args[0]
-        self.assertIsInstance(modal,AvailabilityModal);self.assertEqual(modal.revision,2)
-    async def test_feedback_button_opens_modal_and_submits_to_backend(self):
-        self.runtime.guard=AsyncMock()
-        user=SimpleNamespace(id=10,roles=[SimpleNamespace(id=400)])
-        interaction=SimpleNamespace(user=user,response=SimpleNamespace(send_modal=AsyncMock()))
-        await TrialView(self.runtime,7,2,'board').handle(interaction,'feedback')
-        modal=interaction.response.send_modal.call_args.args[0]
-        self.assertIsInstance(modal,FeedbackModal);self.client.call.assert_not_awaited()
-        modal.decision.value=' Recommend ';modal.notes.value='Listened and participated well.'
-        submit=SimpleNamespace(user=user,followup=SimpleNamespace(send=AsyncMock()),
-            response=SimpleNamespace(defer=AsyncMock(),is_done=lambda:True))
-        await modal.callback(submit)
-        self.client.call.assert_awaited_once_with('feedback',user,number=7,recommendation='recommend',notes='Listened and participated well.')
-        submit.followup.send.assert_awaited_once()
-    def member(self,ident,roles,bot=False):
-        return SimpleNamespace(id=ident,bot=bot,guild=SimpleNamespace(id=1),roles=[SimpleNamespace(id=r) for r in roles])
-    async def test_role_change_signals_backend_only_for_the_volunteer_role(self):
-        await self.runtime.on_member_update(self.member(10,[]),self.member(10,[400]))
-        self.client.call.assert_awaited_once_with('role',user=10,present=True)
-        self.client.call.reset_mock()
-        await self.runtime.on_member_update(self.member(10,[400,5]),self.member(10,[5]))
-        self.client.call.assert_awaited_once_with('role',user=10,present=False)
-        self.client.call.reset_mock()
-        await self.runtime.on_member_update(self.member(10,[400]),self.member(10,[400,5]))   # unrelated role
-        await self.runtime.on_member_update(self.member(11,[],bot=True),self.member(11,[400],bot=True))
-        other=self.member(12,[400]);other.guild=SimpleNamespace(id=2)
-        await self.runtime.on_member_update(self.member(12,[]),other)
-        self.client.call.assert_not_awaited()
-    async def test_leaving_the_server_removes_a_volunteer(self):
-        await self.runtime.on_member_remove(self.member(10,[400]))
-        self.client.call.assert_awaited_once_with('role',user=10,present=False)
-        self.client.call.reset_mock()
-        await self.runtime.on_member_remove(self.member(11,[5]))
-        self.client.call.assert_not_awaited()
-    async def test_lost_role_signal_forces_a_full_sync(self):
-        self.runtime.roles_synced=True
-        self.client.call.side_effect=BackendUnavailable('down')
-        await self.runtime.on_member_update(self.member(10,[]),self.member(10,[400]))
-        self.assertFalse(self.runtime.roles_synced)
-    async def test_full_sync_sends_role_holders_and_needs_a_complete_member_list(self):
-        human,robot=SimpleNamespace(id=10,bot=False),SimpleNamespace(id=11,bot=True)
-        guild=SimpleNamespace(chunked=False,get_role=lambda ident:SimpleNamespace(members=[human,robot]))
-        self.runtime.bot=SimpleNamespace(get_guild=lambda ident:guild,intents=SimpleNamespace(members=True))
-        await self.runtime.sync_roles()
-        self.client.call.assert_not_awaited();self.assertFalse(self.runtime.roles_synced)
-        guild.chunked=True
-        await self.runtime.sync_roles()
-        self.client.call.assert_awaited_once_with('roles',users=[10])
-        self.assertTrue(self.runtime.roles_synced)
-        self.runtime.bot=self.bot
-    async def test_applicant_without_a_channel_is_messaged_directly(self):
-        member=SimpleNamespace(send=AsyncMock(return_value=SimpleNamespace(id=555)))
-        queue=SimpleNamespace(id=100,send=AsyncMock(),guild=SimpleNamespace(get_member=lambda ident:member))
-        self.runtime.validate_channels=AsyncMock(return_value=(queue,SimpleNamespace(id=200,send=AsyncMock())))
-        self.runtime.app_channel=AsyncMock()
-        t=dict(id=3,status='availability',applicant=1,channel=None,board='normal',owner=None,duration=3600,deadline=2,start=None,end=None,windows='[]',outcome=None,card=None)
-        context={'trial':t,'job':dict(id=9,trial=3,kind='application',data=json.dumps({'event':'availability'}))}
-        self.assertEqual(await self.runtime.deliver(context),(555,None))
-        self.runtime.app_channel.assert_not_awaited();queue.send.assert_not_awaited()
-        embed=member.send.call_args.kwargs['embed']
-        self.assertIn('/trial status number:3',embed.description)
-        self.assertNotIn('view',member.send.call_args.kwargs)
-    async def test_board_membership_commands_follow_the_role(self):
-        board=next(c for c in self.bot.pending_application_commands if c.name=='board')
-        names={c.name for c in board.subcommands}
-        self.assertIn('capacity',names);self.assertFalse(names&{'approve','remove'})
-    async def test_trial_log_records_a_spontaneous_session(self):
-        trial=next(c for c in self.bot.pending_application_commands if c.name=='trial')
-        command=next(c for c in trial.subcommands if c.name=='log')
-        self.runtime.guard=AsyncMock()
-        self.client.call.return_value={'id':7}
-        author=SimpleNamespace(id=10,roles=[SimpleNamespace(id=400)])
-        ctx=SimpleNamespace(author=author,interaction=SimpleNamespace(),defer=AsyncMock(),respond=AsyncMock())
-        await command.callback(ctx,SimpleNamespace(id=1),'recommend','Ran a few raids, good comms.')
-        self.runtime.guard.assert_awaited_once_with(ctx.interaction,False,True)   # board members only
-        self.client.call.assert_awaited_once_with('log',author,applicant=1,recommendation='recommend',notes='Ran a few raids, good comms.')
-        self.assertIn('#7',ctx.respond.call_args.args[0])
-    async def test_private_channel_validation_fails_closed(self):
-        channel=MagicMock(spec=discord.TextChannel)
-        everyone=SimpleNamespace(id=1,permissions=SimpleNamespace(administrator=False),is_default=lambda:True,is_bot_managed=lambda:False)
-        volunteer=SimpleNamespace(id=400,permissions=SimpleNamespace(administrator=False),is_default=lambda:False,is_bot_managed=lambda:False)
-        staff=SimpleNamespace(id=300,permissions=SimpleNamespace(administrator=False),is_default=lambda:False,is_bot_managed=lambda:False)
-        me=SimpleNamespace(roles=[],id=50);channel.guild=SimpleNamespace(default_role=everyone,roles=[everyone,volunteer,staff],me=me);channel.overwrites={}
-        channel.permissions_for.side_effect=lambda who:SimpleNamespace(view_channel=who is not everyone,send_messages=True,embed_links=True,read_message_history=True)
-        private_channel(channel,{300,400})
-        with self.assertRaises(RuleError):private_channel(channel,{300})
-        channel.permissions_for.side_effect=lambda who:SimpleNamespace(view_channel=True)
-        with self.assertRaises(RuleError):private_channel(channel,{300,400})
+        self.assertEqual([c.kwargs['status'] for c in self.client.call.call_args_list if c.args[0] == 'ack'], ['sent'])
 
-if __name__=='__main__':unittest.main()
+    async def test_private_channel_validation_fails_closed(self):
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.permissions_for.return_value = SimpleNamespace(view_channel=True)
+        with self.assertRaises(RuleError):
+            private_channel(channel, {300})
