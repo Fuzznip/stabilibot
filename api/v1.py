@@ -28,6 +28,28 @@ class CreateChannelRequest(BaseModel):
     access_users: List[int]
     token: str
 
+class ChannelMessageRequest(BaseModel):
+    message: str
+    # Target a channel by ID, or by name within a category.
+    channel_id: Optional[int] = None
+    channel_name: Optional[str] = None
+    category_name: Optional[str] = None
+    # Role names to ping at the top of the message.
+    mention_roles: List[str] = []
+    # Users whose <@id> mentions in the message text should ping them.
+    mention_users: List[int] = []
+    # If the named channel doesn't exist it is created, visible only to these roles.
+    create_roles: List[str] = []
+    token: str
+
+class ChannelMemberRequest(BaseModel):
+    user_id: int
+    # Target a channel by ID, or by name within a category.
+    channel_id: Optional[int] = None
+    channel_name: Optional[str] = None
+    category_name: Optional[str] = None
+    token: str
+
 class CreateRoleRequest(BaseModel):
     role_name: str
     color: Optional[str] = None  # Hex color code, e.g., "FF0000" for red
@@ -105,6 +127,13 @@ LOCATION_CHANNEL_TYPES = (
     ("voice", lambda guild: guild.voice_channels),
     ("text", lambda guild: guild.text_channels),
 )
+
+
+def _find_text_channel_by_name(category: discord.CategoryChannel, channel_name: str) -> Optional[discord.TextChannel]:
+    """Discord stores text channel names lowercased with spaces as hyphens, so
+    "Iron Man-application" has to be looked up as "iron-man-application"."""
+    normalized = channel_name.strip().lower().replace(" ", "-")
+    return discord.utils.get(category.text_channels, name=normalized)
 
 class V1(commands.Cog):
     def __init__(self, bot: discord.Bot):
@@ -260,6 +289,134 @@ class V1(commands.Cog):
                 response.status_code = 500
                 return {"error": f"Error creating text channel: {str(e)}"}
         
+        @self.router.post("/channels/send-message")
+        async def send_channel_message(request: Request, response: Response, message_request: ChannelMessageRequest):
+            logger.info(f"Received request to send a message to channel: {message_request.channel_id or message_request.channel_name}")
+
+            if message_request.token != os.getenv("API_TOKEN"):
+                logger.warning("Invalid token provided to send_channel_message endpoint")
+                response.status_code = 401
+                return {"error": "Invalid token"}
+
+            guild = self.bot.get_guild(int(os.getenv("GUILD_ID")))
+            if not guild:
+                logger.error("Guild not found")
+                response.status_code = 404
+                return {"error": "Guild not found"}
+
+            try:
+                if message_request.channel_id is not None:
+                    channel = guild.get_channel(message_request.channel_id)
+                    if not isinstance(channel, discord.TextChannel):
+                        response.status_code = 404
+                        return {"error": f"Text channel {message_request.channel_id} not found"}
+                elif message_request.channel_name and message_request.category_name:
+                    category = discord.utils.get(guild.categories, name=message_request.category_name)
+                    if not category:
+                        logger.error(f"Category '{message_request.category_name}' not found")
+                        response.status_code = 404
+                        return {"error": f"Category '{message_request.category_name}' not found"}
+
+                    channel = _find_text_channel_by_name(category, message_request.channel_name)
+                    if not channel:
+                        # Private by default: only the listed roles (and the bot) can see it.
+                        overwrites = {
+                            guild.default_role: discord.PermissionOverwrite(read_messages=False),
+                            guild.me: discord.PermissionOverwrite(read_messages=True, send_messages=True),
+                        }
+                        for role_name in message_request.create_roles:
+                            role = discord.utils.get(guild.roles, name=role_name)
+                            if not role:
+                                response.status_code = 404
+                                return {"error": f"Role '{role_name}' not found"}
+                            overwrites[role] = discord.PermissionOverwrite(read_messages=True, send_messages=True)
+                        channel = await guild.create_text_channel(
+                            name=message_request.channel_name,
+                            category=category,
+                            overwrites=overwrites
+                        )
+                        logger.info(f"Created text channel '{channel.name}' with ID {channel.id}")
+                else:
+                    response.status_code = 400
+                    return {"error": "Provide channel_id, or channel_name and category_name"}
+
+                # A missing role shouldn't stop the message; it just isn't pinged.
+                roles = []
+                for role_name in message_request.mention_roles:
+                    role = discord.utils.get(guild.roles, name=role_name)
+                    if role:
+                        roles.append(role)
+                    else:
+                        logger.warning(f"Mention role '{role_name}' not found")
+
+                content = message_request.message
+                if roles:
+                    content = " ".join(role.mention for role in roles) + "\n" + content
+
+                # Only the requested roles and users ping; any other mention in the text is inert.
+                users = [discord.Object(id=user_id) for user_id in message_request.mention_users]
+                await channel.send(
+                    content,
+                    allowed_mentions=discord.AllowedMentions(everyone=False, users=users, roles=roles)
+                )
+                return {"message": f"Message sent to '{channel.name}'", "channel_id": str(channel.id)}
+            except discord.errors.Forbidden:
+                logger.error("Bot doesn't have permission to create or post in the channel")
+                response.status_code = 403
+                return {"error": "Bot doesn't have permission to create or post in the channel"}
+            except Exception as e:
+                logger.error(f"Error sending channel message: {str(e)}")
+                response.status_code = 500
+                return {"error": f"Error sending channel message: {str(e)}"}
+
+        @self.router.post("/channels/add-member")
+        async def add_channel_member(request: Request, response: Response, member_request: ChannelMemberRequest):
+            """Lets a server member view and post in a private text channel."""
+            logger.info(f"Received request to add user {member_request.user_id} to channel: {member_request.channel_id or member_request.channel_name}")
+
+            if member_request.token != os.getenv("API_TOKEN"):
+                logger.warning("Invalid token provided to add_channel_member endpoint")
+                response.status_code = 401
+                return {"error": "Invalid token"}
+
+            guild = self.bot.get_guild(int(os.getenv("GUILD_ID")))
+            if not guild:
+                logger.error("Guild not found")
+                response.status_code = 404
+                return {"error": "Guild not found"}
+
+            if member_request.channel_id is not None:
+                channel = guild.get_channel(member_request.channel_id)
+            elif member_request.channel_name and member_request.category_name:
+                category = discord.utils.get(guild.categories, name=member_request.category_name)
+                channel = _find_text_channel_by_name(category, member_request.channel_name) if category else None
+            else:
+                response.status_code = 400
+                return {"error": "Provide channel_id, or channel_name and category_name"}
+
+            if not isinstance(channel, discord.TextChannel):
+                response.status_code = 404
+                return {"error": "Text channel not found"}
+
+            member = guild.get_member(member_request.user_id)
+            if not member:
+                logger.error(f"Member with ID {member_request.user_id} not found")
+                response.status_code = 404
+                return {"error": "Member not found"}
+
+            try:
+                await channel.set_permissions(member, read_messages=True, send_messages=True)
+                logger.info(f"Added '{member.name}' to channel '{channel.name}'")
+                return {"message": f"Added {member.name} to '{channel.name}'", "channel_id": str(channel.id)}
+            except discord.errors.Forbidden:
+                logger.error("Bot doesn't have permission to manage the channel")
+                response.status_code = 403
+                return {"error": "Bot doesn't have permission to manage the channel"}
+            except Exception as e:
+                logger.error(f"Error adding channel member: {str(e)}")
+                response.status_code = 500
+                return {"error": f"Error adding channel member: {str(e)}"}
+
         @self.router.post("/channels/create-voice")
         async def create_voice_channel(request: Request, response: Response, channel_request: CreateChannelRequest):
             logger.info(f"Received request to create voice channel: {channel_request.channel_name} in category: {channel_request.category_name}")
