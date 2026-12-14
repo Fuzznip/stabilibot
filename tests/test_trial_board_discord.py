@@ -174,14 +174,20 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.channel.send.assert_awaited_once()
 
     async def test_board_reminders_go_to_the_queue(self):
-        await self.deliver('nudge', t=trial(volunteers=[]), event='quiet', dest='queue')
-        self.assertIn('Nobody has picked up', self.said(self.queue)[1])
-        self.queue.send.reset_mock()
-        self.assertEqual(await self.deliver('nudge', event='week', dest='queue'), (555, 100))
+        self.assertEqual(await self.deliver('nudge', t=trial(volunteers=[]), event='unclaimed', dest='queue'), (555, 100))
         content, text, pinged = self.said(self.queue)
-        self.assertIn('no vouches yet', text)
-        self.assertEqual(pinged, [10])
-        self.channel.send.assert_not_awaited()   # the trialist never sees these
+        self.assertIn('Nobody has picked up', text)
+        self.assertEqual(content, '<@&400>')                       # pings the trial board role
+        self.assertEqual([r.id for r in self.queue.send.call_args.kwargs['allowed_mentions'].roles], [400])
+        self.channel.send.assert_not_awaited()   # the trialist never sees this
+
+    async def test_no_vouch_reminder_goes_to_the_trial_channel(self):
+        self.assertEqual((await self.deliver('nudge', event='week', dest='trial'))[0], 555)
+        content, text, pinged = self.said(self.channel)
+        self.assertIn('No vouches on this trial yet', text)
+        self.assertEqual(pinged, [1, 10])
+        self.assertFalse(self.channel.send.call_args.kwargs['allowed_mentions'].roles)
+        self.queue.send.assert_not_awaited()
 
     async def test_closing_reminder_reaches_the_trial_channel(self):
         await self.deliver('nudge', event='closing', dest='trial')

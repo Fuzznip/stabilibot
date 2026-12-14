@@ -15,8 +15,8 @@ Everything happens in the private channel made when they applied:
 2. "X will be one of your trial board volunteers" each time a board member
    picks up their trial. That member is added to the channel.
 3. They chat there, find a time, and play. Nothing is scheduled by the bot.
-4. A nudge if the channel goes quiet for 3 days, and a last call 5 days before
-   the trial ends.
+4. A nudge if the channel goes quiet for 3 days, another if there are no
+   vouches a week in, and a last call 5 days before the trial ends.
 
 A trialist whose application predates this feature has no recorded channel;
 they get the same messages by direct message instead.
@@ -24,8 +24,9 @@ they get the same messages by direct message instead.
 ## What the board sees
 
 A card per trial in the private queue channel, kept up to date, plus reminders:
-a trial nobody has picked up after 3 days, and a trial with no vouches a week
-in. Vouches go only to the staff channel. See [the commands](trial-board-commands.md).
+a trial nobody has picked up after 2 days pings the trial board role there.
+Vouches go only to the staff channel; a member can read their own back on the
+website. See [the commands](trial-board-commands.md).
 
 ## Roles
 

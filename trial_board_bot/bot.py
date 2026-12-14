@@ -328,7 +328,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
         kind=job['kind']
         dest=data.get('dest') or {'card':'queue','vouch':'staff','staff':'staff'}.get(kind,'trial')
         trialist,volunteers=t['applicant'],t['volunteers']
-        mentions,embed=[],self.card(t)
+        mentions,roles,embed=[],[],self.card(t)
         footer=f"Trial {t['id']} · delivery {job['id']}"
 
         if kind=='card':
@@ -359,9 +359,12 @@ class Runtime(commands.Cog, name='TrialBoard'):
             channel=queue
             mentions=volunteers
             who=f"<@{trialist}> (trial #{t['id']})"
+            if data['event']=='unclaimed':
+                # The one message that pings the whole board.
+                roles=self.cfg.volunteer_role_ids
             embed.description={
-                'quiet':f"Nobody has picked up {who} yet. Can someone take it?" if not volunteers
-                        else f"It has been quiet with {who} for a few days. Have you been in touch?",
+                'unclaimed':f"Nobody has picked up {who} yet. Can someone take it? `/trial join` or the website.",
+                'quiet':f"It has been quiet with {who} for a few days. Have you been in touch?",
                 'week':f"A week in and {who} has no vouches yet. If you have played together, leave one with `/trial vouch` or on the website.",
                 'closing':f"The trial for {who} ends {stamp(t['deadline'],'R')}."
             }[data['event']]
@@ -383,6 +386,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 mentions=[trialist,*volunteers]
                 text={
                     'quiet':'It has been quiet here for a few days. Have you found a time to play together?',
+                    'week':('No vouches on this trial yet. If you have not played together, now is a good time to arrange it. '
+                            'Volunteers: once you have, leave a vouch with `/trial vouch` or on the website.'),
                     'closing':f"This trial ends {stamp(t['deadline'],'R')}. If there is still something to do, now is the time."
                 }[data['event']]
             embed=discord.Embed(description=text,color=COLOR)
@@ -409,9 +414,10 @@ class Runtime(commands.Cog, name='TrialBoard'):
                     pass   # they left the server; nothing to take away
             self.channels.add(channel.id)
         embed.set_footer(text=footer)
-        content=mention(mentions) or None
+        content=' '.join([*(f'<@&{r}>' for r in roles),mention(mentions)]).strip() or None
         msg=await channel.send(content,embed=embed,
-                               allowed_mentions=discord.AllowedMentions(everyone=False,roles=False,
+                               allowed_mentions=discord.AllowedMentions(everyone=False,
+                                   roles=[discord.Object(id=r) for r in roles],
                                    users=[discord.Object(id=u) for u in mentions],replied_user=False))
         return msg.id,channel.id
 
