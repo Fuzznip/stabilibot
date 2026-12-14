@@ -18,7 +18,7 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands_and_persistent_buttons_without_database(self):
         commands={c.name:c for c in self.bot.pending_application_commands}
         self.assertEqual(set(commands),{'trial','board'})
-        self.assertEqual({c.name for c in commands['trial'].subcommands},{'start','status','list','reassign','close'})
+        self.assertEqual({c.name for c in commands['trial'].subcommands},{'start','status','list','reassign','close','log'})
         self.assertTrue(TrialView(self.runtime,1,2).is_persistent())
         self.assertTrue(TrialView(self.runtime,1,2,'application').is_persistent())
         self.assertFalse(self.runtime.dispatch.is_running())
@@ -127,6 +127,17 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         board=next(c for c in self.bot.pending_application_commands if c.name=='board')
         names={c.name for c in board.subcommands}
         self.assertIn('capacity',names);self.assertFalse(names&{'approve','remove'})
+    async def test_trial_log_records_a_spontaneous_session(self):
+        trial=next(c for c in self.bot.pending_application_commands if c.name=='trial')
+        command=next(c for c in trial.subcommands if c.name=='log')
+        self.runtime.guard=AsyncMock()
+        self.client.call.return_value={'id':7}
+        author=SimpleNamespace(id=10,roles=[SimpleNamespace(id=400)])
+        ctx=SimpleNamespace(author=author,interaction=SimpleNamespace(),defer=AsyncMock(),respond=AsyncMock())
+        await command.callback(ctx,SimpleNamespace(id=1),'recommend','Ran a few raids, good comms.')
+        self.runtime.guard.assert_awaited_once_with(ctx.interaction,False,True)   # board members only
+        self.client.call.assert_awaited_once_with('log',author,applicant=1,recommendation='recommend',notes='Ran a few raids, good comms.')
+        self.assertIn('#7',ctx.respond.call_args.args[0])
     async def test_private_channel_validation_fails_closed(self):
         channel=MagicMock(spec=discord.TextChannel)
         everyone=SimpleNamespace(id=1,permissions=SimpleNamespace(administrator=False),is_default=lambda:True,is_bot_managed=lambda:False)

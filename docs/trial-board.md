@@ -81,9 +81,12 @@ offered volunteers. A volunteer picks a time and the applicant confirms it.
 Reservations count towards capacity and expire within 24 hours or five minutes
 before the session. Cross-trial overlaps are blocked under a PostgreSQL row lock.
 
+Trials that just happen skip all of that: any board member who took part runs
+`/trial log` (or uses the site) and the trial goes straight to staff review.
+
 A volunteer submits short private feedback after the scheduled start. Staff record
 an outcome with `/trial close`; the feature does not change admission/rank roles.
-See [all 12 commands and buttons](trial-board-commands.md).
+See [all 13 commands and buttons](trial-board-commands.md).
 
 The backend endpoint is `POST /trial-board/actions`. The bot passes the real
 Discord actor and current role IDs; server-side checks enforce staff, volunteer

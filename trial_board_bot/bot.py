@@ -535,6 +535,14 @@ def attach_to_bot(bot, cfg, client, standalone=False):
         await client.call('reopen',ctx.author,number=number)
         await ctx.respond('Trial reopened. Fresh availability request queued.',ephemeral=True)
 
+    @trial.command(name='log',description='Board: record a trial you just did, no scheduling needed')
+    async def log_session(ctx, trialist:discord.Member,
+                          recommendation:discord.Option(str,choices=['recommend','more_time','concern']),
+                          notes:discord.Option(str,'Communication, effort, participation and fit',min_length=5,max_length=1800)):
+        await command_guard(ctx,volunteer=True)
+        t=await client.call('log',ctx.author,applicant=trialist.id,recommendation=recommendation,notes=notes)
+        await ctx.respond(f"Logged for trial #{t['id']} and sent to staff. This does not admit or promote anyone.",ephemeral=True)
+
     @trial.command(name='close',description='Staff: record an outcome; does not change Discord roles')
     async def close(ctx,number:int,outcome:discord.Option(str,choices=['accepted','declined','withdrawn'])):
         await command_guard(ctx,staff=True)

@@ -1,6 +1,6 @@
 # Trial board command reference
 
-These are the 12 commands added by the trial-board update. Existing Stabilibot
+These are the 13 commands added by the trial-board update. Existing Stabilibot
 commands are outside this reference. The paired backend owns storage and authorization. Neither feature is deployed or enabled.
 The backend must be reachable; lost HTTP responses are not blindly retried.
 
@@ -165,6 +165,25 @@ Opt out of new assignments while retaining your approval and saved availability.
 It takes no options. Existing bookings still need you or a staff reassignment.
 Pending proposals may no longer be confirmable while you are away; tell staff if
 someone is waiting on one. Use `/board availability` to opt back in.
+
+## Spontaneous trials
+
+### `/trial log`
+
+**Board members.** Record a trial session that already happened. Use this when a
+trialist asks in chat and you just go: there is no availability, offer or booking
+step. The trial moves straight to staff review with your feedback attached.
+
+- `trialist` — required; the member you did the session with. They need an open
+  trial, which starts when their application is accepted.
+- `recommendation` — required; `recommend`, `more_time` or `concern`.
+- `notes` — required; 5–1800 characters on communication, effort, participation
+  and fit. Sent to staff only.
+
+Example: `/trial log trialist:@Applicant recommendation:recommend notes:Ran three raids, good comms.`
+
+Every board member who took part can log the same trial once. If another member
+had a time booked with that trialist, their booking is released and they are told.
 
 ## Viewing trials
 
