@@ -49,7 +49,7 @@ class CogIntegrationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.bot.on_application_command_error,self.original_error)
         self.assertIs(getattr(self.bot,'on_ready',None),self.original_ready)
         self.assertIs(self.bot.allowed_mentions,mentions)
-        self.assertEqual({c.name for c in self.bot.pending_application_commands},{'apply','trial','board'})
+        self.assertEqual({c.name for c in self.bot.pending_application_commands},{'apply','trial'})
         for group in runtime.command_groups:
             self.assertTrue(all(c.has_error_handler() for c in group.subcommands))
         self.assertFalse(runtime.dispatch.is_running())
@@ -63,7 +63,7 @@ class CogIntegrationTests(unittest.IsolatedAsyncioTestCase):
     async def test_duplicate_install_does_not_remove_existing_commands(self):
         attach_to_bot(self.bot,self.cfg,self.client)
         with self.assertRaises(RuleError): attach_to_bot(self.bot,self.cfg,self.client)
-        self.assertEqual({c.name for c in self.bot.pending_application_commands},{'apply','trial','board'})
+        self.assertEqual({c.name for c in self.bot.pending_application_commands},{'apply','trial'})
 
     async def test_disabled_loader_does_not_read_config_or_initialize_database(self):
         with patch.dict(os.environ,{'TRIAL_BOARD_ENABLED':'false'}),patch('trial_board_bot.bot.Config.read') as read:
@@ -76,14 +76,16 @@ class CogIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertIsNone(load_trial_board(self.bot))
         self.assertEqual({c.name for c in self.bot.pending_application_commands},{'apply'})
 
-    async def test_bad_channel_permissions_pause_only_trial_feature(self):
+    async def test_bad_channel_permissions_hold_only_trial_deliveries(self):
         runtime=attach_to_bot(self.bot,self.cfg,self.client)
         runtime.validate_channels=AsyncMock(side_effect=RuleError('Invalid channel access'))
         with patch.object(self.bot,'close',new_callable=AsyncMock) as close, patch.object(runtime.dispatch,'start') as start:
             await runtime.on_ready()
             close.assert_not_awaited()
             start.assert_called_once()
-        self.client.call.assert_awaited_with('suspend')
+        await runtime.dispatch.coro(runtime)
+        # Reported for staff to see on the website; the board itself is not paused.
+        self.client.call.assert_awaited_once_with('problem',message='Invalid channel access')
         self.assertFalse(runtime.dispatch.is_running())
 
 

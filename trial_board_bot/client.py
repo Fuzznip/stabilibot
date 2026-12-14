@@ -42,7 +42,7 @@ class BackendClient:
                         body = await response.json()
                         raise RuleError(body.get('error', 'Trial state changed. Check status before retrying.'))
                     if response.status != 200:
-                        raise BackendUnavailable('Trial backend unavailable. Check /board status before retrying.')
+                        raise BackendUnavailable('Trial backend unavailable. Try again shortly.')
                     body = await response.json()
                     if not isinstance(body, dict) or 'result' not in body:
                         raise BackendUnavailable('Unexpected trial backend response.')

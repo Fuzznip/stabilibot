@@ -42,7 +42,8 @@ class StabilibotHostTests(unittest.IsolatedAsyncioTestCase):
                 names={c.name for c in bot.pending_application_commands}
                 self.assertTrue({'apply','gear','namechange','roll','stats','register_account'} <= names)
                 self.assertEqual(bool(bot.get_cog('TrialBoard')),enabled)
-                self.assertEqual({'trial','board'} <= names,enabled)
+                self.assertEqual('trial' in names,enabled)
+                self.assertNotIn('board',names)
                 self.assertEqual(bot.on_ready.__func__,namespace['Stabilibot'].on_ready)
                 self.assertEqual(bot.on_application_command_error.__func__,
                                  namespace['Stabilibot'].on_application_command_error)
@@ -66,10 +67,10 @@ class StabilibotHostTests(unittest.IsolatedAsyncioTestCase):
     async def test_default_disabled_preserves_existing_host(self):
         await self.load_host(False)
 
-    async def test_enabled_adds_only_trial_command_groups(self):
+    async def test_enabled_adds_only_the_trial_command_group(self):
         disabled=await self.load_host(False)
         enabled=await self.load_host(True)
-        self.assertEqual(enabled-disabled,{'trial','board'})
+        self.assertEqual(enabled-disabled,{'trial'})
         self.assertFalse(disabled-enabled)
 
 
