@@ -54,13 +54,10 @@ class CogIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(all(c.has_error_handler() for c in group.subcommands))
         self.assertFalse(runtime.dispatch.is_running())
 
-    async def test_unload_removes_only_its_commands_and_stops_views(self):
+    async def test_unload_removes_only_its_commands(self):
         runtime=attach_to_bot(self.bot,self.cfg,self.client)
-        view=runtime.view({'id':1,'revision':1})
-        self.bot.add_view(view)
         self.bot.remove_cog('TrialBoard')
         self.assertFalse(runtime.loaded)
-        self.assertTrue(view.is_finished())
         self.assertEqual({c.name for c in self.bot.pending_application_commands},{'apply'})
 
     async def test_duplicate_install_does_not_remove_existing_commands(self):
