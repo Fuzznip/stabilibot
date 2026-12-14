@@ -1,7 +1,7 @@
 """Discord adapter for the trial workflow; import does not log in or send messages.
 
 The trialist's side lives entirely in their private Discord channel: the bot
-announces their volunteers there, lets those volunteers into the channel, and
+announces Trial Board members there, lets those members into the channel, and
 posts a few reminders. Board members and staff use the website or the helper
 commands below. The backend owns every rule; this module only translates.
 """
@@ -114,6 +114,9 @@ class Runtime(commands.Cog, name='TrialBoard'):
         self.reported = {}
         self.quiet_days = 3
         self.cycles = 0
+        # The channel/configuration problem last reported to the backend: text,
+        # None for "all clear", or False while nothing has been reported yet.
+        self.problem = False
 
     def cog_unload(self):
         self.loaded = False
@@ -199,9 +202,24 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 raise RuleError('A configured staff or trial board role is missing.')
         queue = guild.get_channel(self.cfg.queue_channel_id)
         staff = guild.get_channel(self.cfg.staff_channel_id)
-        private_channel(queue,set(self.cfg.staff_role_ids+self.cfg.volunteer_role_ids))
-        private_channel(staff,set(self.cfg.staff_role_ids))
+        # Say which channel, so staff reading this on the website know where to look.
+        for label,channel,roles in (('Trial board channel',queue,self.cfg.staff_role_ids+self.cfg.volunteer_role_ids),
+                                    ('Trial staff channel',staff,self.cfg.staff_role_ids)):
+            try:
+                private_channel(channel,set(roles))
+            except RuleError as error:
+                raise RuleError(f'{label}: {error}') from None
         return queue,staff
+
+    async def report(self, problem):
+        """Tell the backend what is stopping deliveries (None: nothing), for staff to see on the website."""
+        if problem == self.problem:
+            return
+        try:
+            await self.client.call('problem',message=problem)
+            self.problem = problem
+        except RuleError:
+            pass   # said again on the next cycle
 
     async def guard(self, interaction, staff=False, volunteer=False):
         if not self.loaded:
@@ -212,7 +230,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
         if staff and not self.is_staff(interaction.user):
             raise RuleError('This action is for configured staff roles only.')
         if volunteer and not await self.is_volunteer(interaction.user):
-            raise RuleError('You need the trial board role first.')
+            raise RuleError('You need the Trial Board role first.')
 
     async def trial_channel(self,t,also=()):
         """The trialist's private channel: them, staff, and their volunteers."""
@@ -239,7 +257,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
         embed.add_field(name='Trialist',value=f"<@{t['applicant']}>")
         embed.add_field(name='Channel',value=f"<#{t['channel']}>" if t['channel'] else 'Direct message')
         embed.add_field(name='Ends',value=stamp(t['deadline'],'R'))
-        embed.add_field(name='Volunteers',value=mention(t['volunteers']) or 'Nobody yet',inline=False)
+        embed.add_field(name='Trial Board',value=mention(t['volunteers']) or 'Nobody yet',inline=False)
         embed.add_field(name='Vouches',value=str(len(t['vouches'])))
         return embed
 
@@ -261,27 +279,30 @@ class Runtime(commands.Cog, name='TrialBoard'):
 
     @commands.Cog.listener()
     async def on_ready(self):
-        if self.dispatch.is_running():
-            return
-        try:
-            await self.validate_channels()
-            await self.restore()
-        except RuleError as error:
-            log.error('Trial startup validation failed (%s). Worker will recheck.',type(error).__name__)
-            if not isinstance(error,BackendUnavailable):
-                try:
-                    await self.client.call('suspend')
-                except RuleError:
-                    pass
-        # Also retries startup after an unavailable backend; no host event is replaced.
-        self.dispatch.start()
+        # The loop validates and connects on its first pass and keeps retrying,
+        # so a restart needs nothing from staff. No host event is replaced.
+        if not self.dispatch.is_running():
+            self.dispatch.start()
 
     @tasks.loop(seconds=30)
     async def dispatch(self):
         try:
-            await self.validate_channels()
-            if not self.ready:
-                await self.restore()
+            try:
+                await self.validate_channels()
+                if not self.ready:
+                    await self.restore()
+            except BackendUnavailable:
+                raise
+            except RuleError as error:
+                # Hold every message while a board channel or the configuration is
+                # wrong. Staff see why on the website; sending picks up by itself
+                # on the first pass after it is fixed.
+                self.ready=False
+                if error.args[0] != self.problem:
+                    log.error('Trial deliveries are on hold: channel or configuration check failed.')
+                await self.report(error.args[0])
+                return
+            await self.report(None)
             if not self.roles_synced:
                 await self.sync_roles()
             self.cycles += 1
@@ -311,12 +332,9 @@ class Runtime(commands.Cog, name='TrialBoard'):
         except BackendUnavailable:
             log.error('Trial backend unavailable; no deliveries will be retried blindly.')
         except RuleError:
+            # The backend refused something mid-cycle; reconnect from scratch next pass.
             self.ready=False
-            try:
-                await self.client.call('suspend')
-            except RuleError:
-                pass
-            log.error('Trial permission/configuration validation failed; workflow paused.')
+            log.error('Trial dispatcher was refused by the backend; will recheck next cycle')
         except Exception as error:
             log.error('Trial dispatcher failed (%s); will recheck next cycle',type(error).__name__)
 
@@ -374,18 +392,18 @@ class Runtime(commands.Cog, name='TrialBoard'):
             # People are named inside the embed only; a second line of pings above it is noise.
             if kind=='welcome':
                 text=(f"Welcome to your trial, <@{trialist}>! It runs until {stamp(t['deadline'],'D')}. "
-                      'Trial board volunteers will introduce themselves here, and you can sort out a good time to play together in this channel.')
+                      'Trial Board members will introduce themselves here, and you can sort out a good time to play together in this channel.')
             elif kind=='assigned':
                 grant=data['user']
-                text=f"<@{grant}> will be one of your trial board volunteers. Say hello and work out a time that suits you both."
+                text=f"<@{grant}> from the Trial Board will be helping with your trial. Say hello and work out a time that suits you both."
             elif kind=='left':
                 revoke=data['user']
-                text=f"<@{revoke}> is no longer one of your trial board volunteers."
+                text=f"<@{revoke}> from the Trial Board is no longer helping with your trial."
             else:
                 text=mention([trialist,*volunteers])+' '+{
                     'quiet':'It has been quiet here for a few days. Have you found a time to play together?',
                     'week':('No vouches on this trial yet. If you have not played together, now is a good time to arrange it. '
-                            'Volunteers: once you have, leave a vouch with `/trial vouch` or on the website.'),
+                            'Trial Board: once you have, leave a vouch with `/trial vouch` or on the website.'),
                     'closing':f"This trial ends {stamp(t['deadline'],'R')}. If there is still something to do, now is the time."
                 }[data['event']]
             embed=discord.Embed(description=text,color=COLOR)
@@ -427,49 +445,48 @@ def attach_to_bot(bot, cfg, client, standalone=False):
     error handlers let Stabilibot retain its existing global error handler.
     """
     names={c.name for c in [*bot.pending_application_commands,*bot.application_commands]}
-    if names & {'trial','board'} or bot.get_cog('TrialBoard') is not None:
+    if 'trial' in names or bot.get_cog('TrialBoard') is not None:
         raise RuleError('Trial commands or the TrialBoard cog are already installed.')
     runtime=Runtime(bot,cfg,client,standalone=standalone)
     trial=discord.SlashCommandGroup('trial','Help with and review clan trials',guild_ids=[cfg.guild_id])
-    board=discord.SlashCommandGroup('board','Run the trial board',guild_ids=[cfg.guild_id])
     recommendation=discord.Option(str,choices=['recommend','more_time','concern'])
 
     async def command_guard(ctx,staff=False,volunteer=False):
         await ctx.defer(ephemeral=True)
         await runtime.guard(ctx.interaction,staff,volunteer)
 
-    @trial.command(name='join',description='Board: volunteer for a trial; they are told in their channel')
+    @trial.command(name='join',description='Trial Board: pick up a trial; they are told in their channel')
     async def join(ctx, trialist:discord.Member):
         await command_guard(ctx,volunteer=True)
         t=await client.call('join',ctx.author,applicant=trialist.id)
         where=f"<#{t['channel']}>" if t['channel'] else 'a direct message'
         await ctx.respond(f"You are on trial #{t['id']}. They will be told in {where}; say hello there.",ephemeral=True)
 
-    @trial.command(name='leave',description='Board: step back from a trial you volunteered for')
+    @trial.command(name='leave',description='Trial Board: step back from a trial you picked up')
     async def leave(ctx, trialist:discord.Member):
         await command_guard(ctx,volunteer=True)
         t=await client.call('leave',ctx.author,applicant=trialist.id)
         await ctx.respond(f"You are no longer on trial #{t['id']}.",ephemeral=True)
 
-    @trial.command(name='vouch',description='Board: tell staff how a trial went (private)')
+    @trial.command(name='vouch',description='Trial Board: tell staff how a trial went (private)')
     async def vouch(ctx, trialist:discord.Member, recommendation:recommendation,
                     notes:discord.Option(str,'Communication, effort, participation and fit',min_length=5,max_length=1800)):
         await command_guard(ctx,volunteer=True)
         t=await client.call('vouch',ctx.author,applicant=trialist.id,recommendation=recommendation,notes=notes)
         await ctx.respond(f"Sent to staff for trial #{t['id']}. This does not admit or promote anyone.",ephemeral=True)
 
-    @trial.command(name='list',description='Board/staff: open trials')
+    @trial.command(name='list',description='Trial Board/staff: open trials')
     async def listing(ctx):
         await command_guard(ctx)
         if not runtime.is_staff(ctx.author) and not await runtime.is_volunteer(ctx.author):
-            raise RuleError('This list is for the trial board and staff.')
+            raise RuleError('This list is for the Trial Board and staff.')
         rows=(await client.call('list',ctx.author))[:30]
         text='\n'.join(
-            f"<@{t['applicant']}> · ends {stamp(t['deadline'],'R')} · {len(t['volunteers'])} volunteers · {len(t['vouches'])} vouches"
+            f"<@{t['applicant']}> · ends {stamp(t['deadline'],'R')} · {len(t['volunteers'])} from the Trial Board · {len(t['vouches'])} vouches"
             for t in rows) or 'No open trials.'
         await ctx.respond(text[:1900],ephemeral=True)
 
-    @trial.command(name='status',description='See a trial: your own, or a member\'s if you are board or staff')
+    @trial.command(name='status',description='See a trial: your own, or a member\'s if you are Trial Board or staff')
     async def status(ctx, trialist:discord.Option(discord.Member,required=False)=None):
         await command_guard(ctx)
         t=await client.call('get',ctx.author,applicant=(trialist or ctx.author).id)
@@ -490,53 +507,6 @@ def attach_to_bot(bot, cfg, client, standalone=False):
         await client.call('close',ctx.author,applicant=trialist.id,outcome=outcome)
         await ctx.respond('Outcome recorded. No membership/rank roles changed.',ephemeral=True)
 
-    @board.command(name='pause',description='Staff: pause trial actions and outgoing messages')
-    async def pause(ctx):
-        await command_guard(ctx,staff=True)
-        await client.call('pause',ctx.author)
-        await ctx.respond('Trial board paused.',ephemeral=True)
-
-    @board.command(name='resume',description='Staff: resume the trial board')
-    async def resume(ctx):
-        await command_guard(ctx,staff=True)
-        await client.call('resume',ctx.author)
-        await ctx.respond('Trial board resumed.',ephemeral=True)
-
-    @board.command(name='status',description='Staff: view pause state and unresolved deliveries')
-    async def health(ctx):
-        await command_guard(ctx,staff=True)
-        health=await client.call('health',ctx.author)
-        issues=health['issues']
-        text=f"Paused: {health['paused']} · Unresolved deliveries: {len(issues)}\n"
-        text+='\n'.join(f"Delivery {j['id']} · trial {j['trial']} · {j['kind']} · {j['status']}" for j in issues[:25])
-        await ctx.respond(text[:1900],ephemeral=True)
-
-    @board.command(name='recover',description='Staff: reconcile a failed/uncertain delivery after inspecting Discord')
-    async def recover(ctx,delivery:int,action:discord.Option(str,choices=['found','retry']),message_id:str=''):
-        await command_guard(ctx,staff=True)
-        job=await client.call('job',ctx.author,delivery=delivery)
-        if job['status'] not in ('failed','uncertain'):
-            raise RuleError('Only unresolved deliveries can be reconciled.')
-        if action=='retry':
-            await client.call('recover',ctx.author,delivery=delivery,status='pending')
-            await ctx.respond('Queued again. This action assumes staff verified no message was delivered.',ephemeral=True)
-            return
-        t=await client.call('get',ctx.author,number=job['trial'])
-        where=json.loads(job['data']).get('dest') or {'card':'queue','vouch':'staff','staff':'staff'}.get(job['kind'],'trial')
-        dest={'queue':cfg.queue_channel_id,'staff':cfg.staff_channel_id}.get(where,t['channel'])
-        if dest is None:
-            raise RuleError('That delivery was a direct message, which cannot be inspected. Use retry.')
-        channel=bot.get_channel(dest) or await bot.fetch_channel(dest)
-        try:
-            msg=await channel.fetch_message(int(message_id))
-        except ValueError:
-            raise RuleError('Provide the Discord message ID.')
-        marker=f"Trial {t['id']} · delivery {delivery}"
-        if msg.author.id != bot.user.id or not any(e.footer.text==marker for e in msg.embeds):
-            raise RuleError('That message is not the expected bot delivery.')
-        await client.call('recover',ctx.author,delivery=delivery,status='sent',message=msg.id,channel=channel.id)
-        await ctx.respond('Receipt reconciled; no message resent.',ephemeral=True)
-
     async def trial_command_error(ctx,error):
         original=getattr(error,'original',error)
         if isinstance(original,RuleError):
@@ -545,7 +515,7 @@ def attach_to_bot(bot, cfg, client, standalone=False):
             log.error('Command failed (%s)',type(original).__name__)
             await reply(ctx.interaction,'The action could not be completed. Check current status before retrying.')
 
-    runtime.command_groups=[trial,board]
+    runtime.command_groups=[trial]
     for group in runtime.command_groups:
         for command in group.subcommands:
             command.error(trial_command_error)

@@ -2,9 +2,9 @@
 
 Paired with `stabilisite-backend`, which owns all trial data and rules, and
 `stabilisite`, whose `/trials` pages are where board members and staff mostly
-work. Stabilibot delivers the messages, lets volunteers into trial channels,
+work. Stabilibot delivers the messages, lets Trial Board members into trial channels,
 reports role changes and channel activity, and offers a few helper commands.
-Both services are off by default; the backend board starts paused.
+Both services are off by default.
 
 ## What a trialist sees
 
@@ -12,7 +12,7 @@ Everything happens in the private channel made when they applied:
 
 1. A welcome when staff accept their application: the trial has started and
    when it ends.
-2. "X will be one of your trial board volunteers" each time a board member
+2. "X from the Trial Board will be helping with your trial" each time a board member
    picks up their trial. That member is added to the channel.
 3. They chat there, find a time, and play. Nothing is scheduled by the bot.
 4. A nudge if the channel goes quiet for 3 days, another if there are no
@@ -49,19 +49,27 @@ website. See [the commands](trial-board-commands.md).
    private staff channel (staff roles only). `@everyone` must not see either.
 6. Permissions: View Channel, Send Messages, Embed Links and Read Message
    History in those channels and in trial channels, plus **Manage Permissions
-   on the trial channels** so volunteers can be added and removed.
+   on the trial channels** so Trial Board members can be added and removed.
 7. Set `TRIAL_BOARD_ENABLED=true` on both services and `enabled = true` in the
-   TOML, restart, check `/board status`, then `/board resume`.
+   TOML, and restart. The board is then running; there is nothing to resume,
+   now or after later restarts.
 
-Channel checks fail closed: if a role or member who should not see a private
-channel can, the board pauses itself until staff fix the permissions.
+Staff run the board from the website's Trials page, not from Discord: that is
+where they see problems, deal with messages that did not send, and can pause
+everything in an emergency.
+
+Channel checks fail closed: if a role or member who should not see the queue or
+staff channel can, or the bot's IDs disagree with the backend's, the bot sends
+nothing and reports the reason to the backend, which shows it to staff on the
+Trials page. It rechecks every 30 seconds and carries on by itself once fixed.
 
 ## Delivery and outages
 
 The bot polls every 30 seconds for one message at a time. If the backend is
 down nothing is sent and nothing is retried blindly. A send that may or may not
 have landed is marked uncertain and blocks that trial's later messages until
-staff check the channel and run `/board recover`. Before posting a quiet
+staff check the channel and, on the Trials page, send it again or drop it. Each
+message carries the footer `Trial N · delivery J` to look for. Before posting a quiet
 reminder the bot reads the channel; if people did talk while it was offline it
 reports that and drops the reminder.
 
@@ -74,5 +82,5 @@ python -m trial_board_bot.demo
 ```
 
 These are offline. Before enabling for the clan, run through it once on a test
-server: role add/remove, accept an application on the site, volunteer, check
+server: role add/remove, accept an application on the site, pick the trial up, check
 the channel message and access, vouch, close, and one of each reminder.
