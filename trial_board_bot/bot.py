@@ -560,7 +560,7 @@ def attach_to_bot(bot, cfg, client, standalone=False):
         t=await client.call('leave',ctx.author,applicant=trialist.id)
         await ctx.respond(f"You are no longer on trial #{t['id']}.",ephemeral=True)
 
-    @trial.command(name='vouch',description='Trial Board: tell staff how a trial went (private)')
+    @trial.command(name='vouch',description='Trial Board: tell staff how a trial went (staff and the board can read it)')
     async def vouch(ctx, trialist:discord.Member, recommendation:recommendation,
                     notes:discord.Option(str,'Communication, effort, participation and fit',min_length=5,max_length=1800)):
         await command_guard(ctx,volunteer=True)
