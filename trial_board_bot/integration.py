@@ -6,7 +6,7 @@ log=logging.getLogger(__name__)
 
 
 def load_trial_board(bot):
-    # Check the switch before importing the adapter, opening SQLite or registering commands.
+    # Check the switch before importing the adapter or registering commands.
     if os.getenv('TRIAL_BOARD_ENABLED','false').strip().lower() != 'true':
         return None
     existing=bot.get_cog('TrialBoard')
@@ -15,15 +15,14 @@ def load_trial_board(bot):
     from .bot import Config, attach_to_bot
     from .client import BackendClient
     try:
-        cfg=Config.read(os.getenv('TRIAL_BOARD_CONFIG','private/trial-board.toml'))
-        if not cfg.enabled:
-            log.info('Trial board disabled in config; existing Stabilibot continues normally.')
-            return None
-        if cfg.guild_id != int(os.getenv('GUILD_ID','0')):
-            raise ValueError('Trial configuration must use the existing Stabilibot guild.')
-        return attach_to_bot(bot,cfg,BackendClient(cfg.guild_id))
+        # The server is Stabilibot's own. Channels, roles and timings are staff's
+        # settings on the website, which the backend hands over on every poll.
+        guild=int(os.getenv('GUILD_ID','0'))
+        if guild <= 0:
+            raise ValueError('GUILD_ID is not set.')
+        return attach_to_bot(bot,Config(guild),BackendClient(guild))
     except Exception as error:
-        # A trial config problem must not take down unrelated clan functions.
-        # Do not log private configuration values or exception payloads.
-        log.error('Trial board was not loaded (%s). Check its private config.',type(error).__name__)
+        # A trial setup problem must not take down unrelated clan functions.
+        # Do not log secrets or exception payloads.
+        log.error('Trial board was not loaded (%s). Check GUILD_ID, BACKEND_URL, BACKEND_API_KEY and TRIAL_BOARD_API_KEY.',type(error).__name__)
         return None

@@ -1,4 +1,4 @@
-"""Run offline checks by default; --live and enabled=true are both required to log in."""
+"""Run offline checks by default; --live is required to log in."""
 import argparse
 import asyncio
 import logging
@@ -11,17 +11,17 @@ from .client import RuleError, BackendClient
 
 def main():
     parser=argparse.ArgumentParser(description='Stability trial coordination bot')
-    parser.add_argument('--config',default='private/trial-board.toml')
+    parser.add_argument('--guild',type=int,default=int(os.getenv('GUILD_ID','0')),help='Discord server ID (default: GUILD_ID)')
     parser.add_argument('--live',action='store_true',help='Connect the approved bot to Discord')
     parser.add_argument('--sync',action='store_true',help='Explicitly register commands in the configured guild')
     args=parser.parse_args()
     try:
-        cfg=Config.read(args.config)
+        if args.guild <= 0:
+            raise RuleError('Set GUILD_ID or pass --guild.')
+        cfg=Config(args.guild)
         if not args.live:
-            print('Configuration parsed. Offline only; no Discord login or command registration.')
+            print('Offline only; no Discord login or command registration.')
             return
-        if not cfg.enabled:
-            raise RuleError('Set enabled=true only after approving the channels and workflow.')
         token=os.environ.get('TRIAL_BOT_TOKEN')
         if not token:
             raise RuleError('Set TRIAL_BOT_TOKEN in the hosting secret store. Never commit it.')
