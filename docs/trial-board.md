@@ -17,9 +17,25 @@ Everything happens in the private channel made when they applied:
 3. They chat there, find a time, and play. Nothing is scheduled by the bot.
 4. A nudge if the channel goes quiet for 3 days, another if there are no
    vouches a week in, and a last call 5 days before the trial ends.
+5. Staff's verdict, with a ping:
+   - **Failed**: why, in staff's words, and that the trial has ended. They
+     leave the clan (website rank and Discord roles) straight away. The channel
+     stays open for 24 hours for closing words.
+   - **Approved**: a welcome, and when they become a Quester (the end of the
+     trial period). At that time they are promoted and told so, staff are
+     pinged in the staff channel to set the in-game rank, and the channel
+     stays open for 24 more hours.
+6. After those 24 hours the bot saves the channel as an HTML transcript in the
+   transcripts channel (`TICKET_TRANSCRIPT_CHANNEL_ID`, the same one tickets
+   use) and deletes the channel. It is never deleted unless the transcript was
+   posted first.
 
 A trialist whose application predates this feature has no recorded channel;
-they get the same messages by direct message instead.
+they get the same messages by direct message instead, and there is nothing to
+save or delete.
+
+The backend makes the rank changes (through the bot's role endpoints, like
+every other rank change); this module only posts and archives.
 
 ## What the board sees
 
@@ -48,7 +64,12 @@ website. See [the commands](trial-board-commands.md).
    private staff channel (staff roles only). `@everyone` must not see either.
 5. Permissions: View Channel, Send Messages, Embed Links and Read Message
    History in those channels and in trial channels, plus **Manage Permissions
-   on the trial channels** so Trial Board members can be added and removed.
+   on the trial channels** so Trial Board members can be added and removed and
+   **Manage Channels** there so a finished trial's channel can be deleted.
+   In the transcripts channel: Send Messages, Embed Links and Attach Files.
+   Set `TICKET_TRANSCRIPT_CHANNEL_ID` (it falls back to `VERIFY_LOG_CHANNEL_ID`);
+   with neither set, closing a channel fails and shows up for staff on the
+   Trials page as a message that did not send, and the channel is kept.
 6. Set `TRIAL_BOARD_ENABLED=true` on both services and restart.
 7. On the website, a staff member opens Trials, then Settings, picks the two
    channels and the roles, and saves. The board is then running; there is
@@ -89,4 +110,5 @@ python -m trial_board_bot.demo
 
 These are offline. Before enabling for the clan, run through it once on a test
 server: role add/remove, accept an application on the site, pick the trial up, check
-the channel message and access, vouch, close, and one of each reminder.
+the channel message and access, vouch, one of each reminder, and both verdicts
+through to the transcript and the channel being deleted.

@@ -4,12 +4,17 @@ The trialist's side lives entirely in their private Discord channel: the bot
 announces Trial Board members there, lets those members into the channel, and
 posts a few reminders. Board members and staff use the website or the helper
 commands below. The backend owns every rule; this module only translates.
+
+Staff's verdict ends there too: the bot posts it, and a day after it has played
+out saves the channel to the transcripts channel and deletes it.
 """
 import asyncio
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+import io
 import json
 import logging
+import os
 import time
 import uuid
 
@@ -17,6 +22,7 @@ import discord
 from discord.ext import commands, tasks
 
 from .client import BackendClient, BackendUnavailable, RuleError
+from .transcript import render_html
 
 log = logging.getLogger(__name__)
 
@@ -24,6 +30,13 @@ COLOR = 0xa32935
 # Report conversation in a trial channel to the backend at most this often.
 ACTIVITY_INTERVAL = 600
 RECOMMENDATIONS = {'recommend': 'Vouch', 'more_time': 'Needs more time', 'concern': 'Concern'}
+# Saving a long channel and uploading it takes longer than posting a message.
+ARCHIVE_TIMEOUT = 200
+
+
+def transcript_channel_id():
+    """Where closed trial channels are saved: the same channel as ticket transcripts."""
+    return int(os.getenv('TICKET_TRANSCRIPT_CHANNEL_ID') or os.getenv('VERIFY_LOG_CHANNEL_ID') or 0)
 
 
 class Skip(Exception):
@@ -55,6 +68,16 @@ def safe(text):
 
 def mention(users):
     return ' '.join(f'<@{u}>' for u in users)
+
+
+def quote(text):
+    """Staff's own words, shown as a quote with nothing in them able to ping or format."""
+    return '\n'.join(f'> {line}' for line in safe(text or '').splitlines()) or '> (no reason given)'
+
+
+def closing(t):
+    """How long the trial channel stays open, for a sentence ending '... then it will be closed.'"""
+    return f"until {stamp(t['archive_at'])}" if t.get('archive_at') else 'for about a day'
 
 
 def private_channel(channel, roles, users=()):
@@ -255,6 +278,63 @@ class Runtime(commands.Cog, name='TrialBoard'):
         embed.add_field(name='Vouches',value=str(len(t['vouches'])))
         return embed
 
+    def staff_text(self,t,event):
+        who=f"<@{t['applicant']}>"
+        if event=='deadline':
+            return 'This trial has reached its end date. Staff review needed; nothing was decided automatically.'
+        if event=='promoted':
+            return (f"{who} passed their trial and is now a Quester on the website and in Discord. "
+                    '**They still need the Quester rank in game.**')
+        if event=='not_promoted':
+            return f"The trial for {who} was approved, but they are no longer a Trialist in the clan, so their rank was left alone."
+        if t['outcome']=='accepted':
+            when=f"when the trial period ends, {stamp(t['deadline'],'R')}" if t['deadline']>time.time() else 'now'
+            return f"Staff approved this trial. {who} becomes a Quester {when}; staff are pinged here then to set the in-game rank."
+        if t['outcome']=='declined':
+            return (f"Staff failed this trial. {who} is out of the clan on the website and in Discord; "
+                    '**remove them from the clan in game.** Their channel is saved to transcripts and deleted '
+                    f"after it has stayed open {closing(t)}.\n\n**Reason given**\n{quote(t.get('reason'))}")
+        return f"Staff recorded the outcome: {t['outcome']}. Nothing else was changed."
+
+    async def closing_channel(self,t,keep):
+        """The trial channel about to be saved and deleted. `keep`: channels that must never be."""
+        try:
+            channel=self.bot.get_channel(t['channel']) or await self.bot.fetch_channel(t['channel'])
+        except discord.NotFound:
+            raise Skip() from None   # already deleted by hand; nothing left to save
+        if not isinstance(channel,discord.TextChannel) or channel.guild.id != self.cfg.guild_id or channel.id in keep:
+            raise RuleError('The trial channel is not a channel this bot may close.')
+        if not channel.permissions_for(channel.guild.me).manage_channels:
+            raise RuleError('Bot needs Manage Channels in the trial channel to close it.')
+        return channel
+
+    async def archive(self,t,footer,keep):
+        """Save the trial channel to the transcripts channel, then delete it."""
+        guild=self.bot.get_guild(self.cfg.guild_id)
+        target=transcript_channel_id()
+        destination=guild.get_channel(target) if guild and target else None
+        if destination is None:
+            raise RuleError('Set TICKET_TRANSCRIPT_CHANNEL_ID to the channel that keeps transcripts.')
+        channel=await self.closing_channel(t,(*keep,destination.id))
+        messages=[m async for m in channel.history(limit=None,oldest_first=True)]
+        verdict={'accepted':'Approved','declined':'Failed'}.get(t['outcome'],t['outcome'] or 'Closed')
+        page=render_html(f"Trial #{t['id']} · #{channel.name}",[
+            ('Trialist',next((m.author.display_name for m in messages if m.author.id==t['applicant']),None) or t['applicant']),
+            ('Verdict',verdict),('Reason',t.get('reason')),('Messages',len(messages)),
+            ('Saved',datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC'))],messages)
+        embed=discord.Embed(title=f"Trial #{t['id']} transcript",color=COLOR,
+                            description=f"`#{channel.name}` · <@{t['applicant']}> · {len(messages)} messages")
+        embed.add_field(name='Verdict',value=verdict)
+        if t.get('reason'):
+            embed.add_field(name='Reason',value=safe(t['reason'])[:1024],inline=False)
+        embed.set_footer(text=footer)
+        # Saved first: if the upload fails the channel is left alone.
+        msg=await destination.send(embed=embed,file=discord.File(io.BytesIO(page.encode('utf-8')),filename=f'{channel.name}.html'),
+                                   allowed_mentions=discord.AllowedMentions.none())
+        await channel.delete(reason=f"Trial {t['id']} closed; transcript saved")
+        self.channels.discard(channel.id)
+        return msg.id,destination.id
+
     # ---- startup and delivery loop
 
     async def restore(self):
@@ -307,7 +387,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 job=context['job']
                 ack=dict(worker=self.worker,delivery=job['id'],claim_token=job['claim_token'])
                 try:
-                    message,channel=await asyncio.wait_for(self.deliver(context),timeout=60)
+                    message,channel=await asyncio.wait_for(
+                        self.deliver(context),timeout=ARCHIVE_TIMEOUT if job['kind']=='archive' else 60)
                 except Skip:
                     await self.client.call('ack',status='cancelled',**ack)
                 except (RuleError,discord.Forbidden,discord.NotFound) as error:
@@ -338,6 +419,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
         mentions,roles,embed=[],[],self.card(t)
         footer=f"Trial {t['id']} · delivery {job['id']}"
 
+        if kind=='archive':
+            return await self.archive(t,footer,(queue.id,staff.id))
         if kind=='card':
             embed.description='Pick this up with `/trial join` or on the website, then say hello in their channel.'
             embed.set_footer(text=footer)
@@ -357,10 +440,10 @@ class Runtime(commands.Cog, name='TrialBoard'):
             embed.add_field(name='Recommendation',value=RECOMMENDATIONS[feedback['recommendation']])
         elif kind=='staff':
             channel=staff
-            embed.description={
-                'deadline':'This trial has reached its end date. Staff review needed; nothing was decided automatically.',
-                'closed':f"Staff recorded the outcome: {t['outcome']}. No Discord roles were changed."
-            }[data['event']]
+            if data['event']=='promoted':
+                # Someone has to set the rank in game; nothing can do that for them.
+                roles=self.cfg.staff_role_ids
+            embed.description=self.staff_text(t,data['event'])
         elif dest=='queue':
             # Reminders for the board. `nudge` is the only kind routed here.
             channel=queue
@@ -388,6 +471,19 @@ class Runtime(commands.Cog, name='TrialBoard'):
             elif kind=='left':
                 revoke=data['user']
                 text=f"<@{revoke}> from the Trial Board is no longer helping with your trial."
+            elif kind=='verdict':
+                # The one thing in a trial worth a real ping.
+                mentions=[trialist]
+                if t['outcome']=='declined':
+                    text=(f"<@{trialist}>, your trial was not successful, for this reason:\n\n{quote(t.get('reason'))}\n\n"
+                          f"Your trial has ended. This channel stays open {closing(t)} for any closing words, then it will be closed.")
+                else:
+                    when=f"when your trial period ends, {stamp(t['deadline'],'F')}" if t['deadline']>time.time() else 'shortly'
+                    text=f"Your trial has been approved. Welcome to Stability, <@{trialist}>! You will become a Quester {when}."
+            elif kind=='promoted':
+                mentions=[trialist]
+                text=(f"<@{trialist}>, your trial period is over and you are now a Quester. Congratulations! "
+                      f"Staff have been asked to set your rank in game. This channel stays open {closing(t)}, then it will be closed.")
             else:
                 text=mention([trialist,*volunteers])+' '+{
                     'quiet':'It has been quiet here for a few days. Have you found a time to play together?',
@@ -490,11 +586,17 @@ def attach_to_bot(bot, cfg, client, standalone=False):
         t=await client.call('create',ctx.author,applicant=trialist.id,channel=channel.id,request_id=f'discord:{ctx.interaction.id}')
         await ctx.respond(f"Trial #{t['id']} started.",ephemeral=True)
 
-    @trial.command(name='close',description='Staff: record an outcome; does not change Discord roles')
-    async def close(ctx,trialist:discord.Member,outcome:discord.Option(str,choices=['accepted','declined','withdrawn'])):
+    @trial.command(name='close',description='Staff: give the verdict. Approving promotes them; declining removes them from the clan')
+    async def close(ctx,trialist:discord.Member,outcome:discord.Option(str,choices=['accepted','declined','withdrawn']),
+                    reason:discord.Option(str,'Needed when declining; the trialist is shown this',required=False,max_length=1000)=None):
         await command_guard(ctx,staff=True)
-        await client.call('close',ctx.author,applicant=trialist.id,outcome=outcome)
-        await ctx.respond('Outcome recorded. No membership/rank roles changed.',ephemeral=True)
+        t=await client.call('close',ctx.author,applicant=trialist.id,outcome=outcome,reason=reason)
+        await ctx.respond({
+            'accepted':('Trial approved. They are told now, become a Quester when the trial period ends, '
+                        'and staff are pinged then to set the in-game rank. Their channel closes a day after that.'),
+            'declined':(f"Trial failed. They are told why and are out of the clan. Their channel stays open {closing(t)}, "
+                        'then it is saved to transcripts and deleted.'),
+        }.get(outcome,'Outcome recorded. Nothing else was changed.'),ephemeral=True)
 
     async def trial_command_error(ctx,error):
         original=getattr(error,'original',error)

@@ -1,15 +1,17 @@
 """Discord adapter regression tests, with a mocked backend."""
 from datetime import datetime, timezone
 import json
+import os
 import time
 from types import SimpleNamespace
 import unittest
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import discord
 
-from trial_board_bot.bot import Config, build_bot, private_channel
+from trial_board_bot.bot import Config, Skip, build_bot, private_channel
 from trial_board_bot.client import BackendUnavailable, RuleError
+from trial_board_bot.transcript import render_html
 
 REMOTE = dict(guild_id=1, queue_channel_id=100, staff_channel_id=200, staff_role_ids=[300],
               volunteer_role_ids=[400], quiet_days=3)
@@ -19,7 +21,8 @@ BOOT = {'config': REMOTE, 'paused': False, 'channels': []}
 
 def trial(**changes):
     base = dict(id=3, status='open', applicant=1, channel=151, created=1, deadline=2_000_000_000, revision=4,
-                card=None, outcome=None, last_activity=None, nudged=None, volunteers=[10], vouches=[])
+                card=None, outcome=None, last_activity=None, nudged=None, volunteers=[10], vouches=[],
+                reason=None, closed_at=None, membership=None, archive_at=None)
     base.update(changes)
     return base
 
@@ -29,12 +32,12 @@ def job(kind, **data):
 
 
 class History:
-    """channel.history(): an async iterator over messages, newest first."""
+    """channel.history(): an async iterator over messages, in the order given."""
 
     def __init__(self, messages):
         self.messages = messages
 
-    def __call__(self, limit=None):
+    def __call__(self, limit=None, oldest_first=False):
         async def walk():
             for message in self.messages:
                 yield message
@@ -238,6 +241,147 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.deliver('card', t=trial(card=900, vouches=[10])), (900, 100))
         self.queue.send.assert_not_awaited()
         self.assertEqual(existing.edit.call_args.kwargs['embed'].fields[4].value, '1')
+
+    # ---- the verdict
+
+    def closed(self, outcome, **changes):
+        return trial(status='closed', outcome=outcome, closed_at=1_800_000_000, **changes)
+
+    async def test_failed_trial_tells_the_trialist_why_and_when_the_channel_closes(self):
+        t = self.closed('declined', reason='Never turned up.\n@everyone **rude**', archive_at=1_800_086_400)
+        self.assertEqual(await self.deliver('verdict', t=t), (555, 151))
+        content, text, pinged = self.said(self.channel)
+        self.assertEqual((content, pinged), ('<@1>', [1]))            # a verdict is worth a real ping
+        self.assertIn('your trial was not successful, for this reason:', text)
+        self.assertIn('> Never turned up.', text)
+        self.assertNotIn('@everyone', text.replace('@\u200beveryone', ''))   # staff's words cannot ping or format
+        self.assertIn('\\*\\*rude', text)
+        self.assertIn('stays open until <t:1800086400:f> for any closing words', text)
+
+    async def test_approved_trial_welcomes_them_and_says_when_they_become_a_quester(self):
+        await self.deliver('verdict', t=self.closed('accepted', membership='promote'))
+        content, text, pinged = self.said(self.channel)
+        self.assertEqual(pinged, [1])
+        self.assertIn('Your trial has been approved. Welcome to Stability, <@1>!', text)
+        self.assertIn('You will become a Quester when your trial period ends, <t:2000000000:F>', text)
+        await self.deliver('verdict', t=self.closed('accepted', deadline=5))     # approved after the trial period
+        self.assertIn('You will become a Quester shortly', self.said(self.channel)[1])
+
+    async def test_verdict_without_a_channel_goes_by_direct_message(self):
+        t = self.closed('declined', channel=None, reason='Never turned up.')
+        self.assertEqual(await self.deliver('verdict', t=t), (555, None))
+        self.assertIn('for about a day', self.dm.send.call_args.kwargs['embed'].description)
+
+    async def test_promotion_is_announced_and_staff_are_pinged_for_the_in_game_rank(self):
+        t = self.closed('accepted', archive_at=1_900_000_000)
+        await self.deliver('promoted', t=t)
+        content, text, pinged = self.said(self.channel)
+        self.assertEqual(pinged, [1])
+        self.assertIn('you are now a Quester', text)
+        self.assertIn('until <t:1900000000:f>', text)
+
+        self.assertEqual(await self.deliver('staff', t=t, event='promoted'), (555, 200))
+        content, text, pinged = self.said(self.staff)
+        self.assertEqual(content, '<@&300>')                          # pings the staff role
+        self.assertEqual([r.id for r in self.staff.send.call_args.kwargs['allowed_mentions'].roles], [300])
+        self.assertIn('still need the Quester rank in game', text)
+
+    async def test_staff_are_told_what_each_verdict_did(self):
+        await self.deliver('staff', t=self.closed('declined', reason='Never turned up.'), event='closed')
+        content, text, pinged = self.said(self.staff)
+        self.assertIsNone(content)
+        self.assertIn('remove them from the clan in game', text)
+        self.assertIn('> Never turned up.', text)
+        await self.deliver('staff', t=self.closed('accepted'), event='closed')
+        self.assertIn('becomes a Quester when the trial period ends', self.said(self.staff)[1])
+        await self.deliver('staff', t=self.closed('accepted'), event='not_promoted')
+        self.assertIn('no longer a Trialist', self.said(self.staff)[1])
+        await self.deliver('staff', t=self.closed('withdrawn'), event='closed')
+        self.assertIn('Nothing else was changed', self.said(self.staff)[1])
+
+    def message(self, author, text, bot=False, **extra):
+        who = SimpleNamespace(id=author, display_name=f'Player {author}', bot=bot,
+                              display_avatar=SimpleNamespace(url=f'https://cdn.example/{author}.png'))
+        return SimpleNamespace(author=who, clean_content=text, embeds=extra.get('embeds', []),
+                               attachments=extra.get('attachments', []),
+                               created_at=datetime(2026, 12, 1, 18, 30, tzinfo=timezone.utc))
+
+    def archiving(self, messages=()):
+        """A trial channel ready to close, and the transcripts channel (777)."""
+        order = []
+        self.channel.name = 'zezima-application'
+        self.channel.history = History(list(messages))
+        self.channel.delete = AsyncMock(side_effect=lambda **kwargs: order.append('deleted'))
+        saved = SimpleNamespace(id=777, send=AsyncMock(side_effect=lambda *a, **k: order.append('saved') or self.sent))
+        self.runtime.bot = SimpleNamespace(get_guild=lambda ident: SimpleNamespace(
+            get_channel=lambda ident: saved if ident == 777 else None))
+        self.addCleanup(setattr, self.runtime, 'bot', self.bot)
+        self.runtime.closing_channel = AsyncMock(return_value=self.channel)
+        return saved, order
+
+    async def test_closed_channel_is_saved_as_a_transcript_then_deleted(self):
+        saved, order = self.archiving([
+            self.message(1, 'Can someone raid tonight? <script>alert(1)</script>'),
+            self.message(10, 'Sure', attachments=[SimpleNamespace(filename='loot.png', url='https://cdn.example/loot.png')]),
+            self.message(99, '', bot=True, embeds=[discord.Embed(title='Verdict', description='Your trial was not successful')])])
+        self.runtime.channels = {151}
+        t = self.closed('declined', reason='Never turned up.')
+        with patch.dict(os.environ, {'TICKET_TRANSCRIPT_CHANNEL_ID': '777'}):
+            self.assertEqual(await self.deliver('archive', t=t), (555, 777))
+        self.assertEqual(order, ['saved', 'deleted'])                  # never deleted before it is saved
+        self.assertEqual(list(self.runtime.closing_channel.call_args.args[1]), [100, 200, 777])
+        sent = saved.send.call_args.kwargs
+        self.assertEqual(sent['file'].filename, 'zezima-application.html')
+        self.assertEqual(sent['embed'].footer.text, 'Trial 3 · delivery 9')
+        self.assertIn('3 messages', sent['embed'].description)
+        page = sent['file'].fp.read().decode('utf-8')
+        self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', page)
+        self.assertNotIn('<script>', page)
+        for expected in ('Player 1', 'Player 10', 'loot.png', 'Your trial was not successful', 'Never turned up.', 'Failed'):
+            self.assertIn(expected, page)
+        self.assertEqual(self.runtime.channels, set())
+        self.channel.send.assert_not_awaited()
+
+    async def test_channel_is_kept_when_there_is_nowhere_to_save_it(self):
+        saved, order = self.archiving()
+        with patch.dict(os.environ, {'TICKET_TRANSCRIPT_CHANNEL_ID': '', 'VERIFY_LOG_CHANNEL_ID': ''}):
+            with self.assertRaises(RuleError):
+                await self.deliver('archive', t=self.closed('declined'))
+        with patch.dict(os.environ, {'TICKET_TRANSCRIPT_CHANNEL_ID': '777'}):
+            saved.send.side_effect = discord.Forbidden(MagicMock(status=403), 'no')
+            with self.assertRaises(discord.Forbidden):
+                await self.deliver('archive', t=self.closed('declined'))
+        self.channel.delete.assert_not_awaited()
+
+    async def test_only_a_real_trial_channel_can_be_closed(self):
+        gone = AsyncMock(side_effect=discord.NotFound(MagicMock(status=404), 'gone'))
+        self.runtime.bot = SimpleNamespace(get_channel=lambda ident: None, fetch_channel=gone)
+        self.addCleanup(setattr, self.runtime, 'bot', self.bot)
+        with self.assertRaises(Skip):                                   # deleted by hand already: nothing to do
+            await self.runtime.closing_channel(trial(), (100, 200, 777))
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id, channel.guild.id = 100, 1
+        self.runtime.bot = SimpleNamespace(get_channel=lambda ident: channel)
+        with self.assertRaisesRegex(RuleError, 'may close'):            # never the board's own channels
+            await self.runtime.closing_channel(trial(channel=100), (100, 200, 777))
+        channel.id = 151
+        channel.permissions_for.return_value = SimpleNamespace(manage_channels=False)
+        with self.assertRaisesRegex(RuleError, 'Manage Channels'):
+            await self.runtime.closing_channel(trial(), (100, 200, 777))
+        channel.permissions_for.return_value = SimpleNamespace(manage_channels=True)
+        self.assertIs(await self.runtime.closing_channel(trial(), (100, 200, 777)), channel)
+
+    async def test_close_command_passes_the_reason_and_says_what_happens_next(self):
+        self.client.call.return_value = self.closed('declined', archive_at=1_800_086_400)
+        ctx, author = await self.run_command('close', SimpleNamespace(id=1), 'declined', 'Never turned up.')
+        self.runtime.guard.assert_awaited_once_with(ctx.interaction, True, False)   # staff only
+        self.client.call.assert_awaited_once_with('close', author, applicant=1, outcome='declined', reason='Never turned up.')
+        self.assertIn('until <t:1800086400:f>', ctx.respond.call_args.args[0])
+
+    def test_empty_transcript_still_renders(self):
+        page = render_html('Trial #3', [('Verdict', 'Failed'), ('Reason', None)], [])
+        self.assertIn('No messages.', page)
+        self.assertNotIn('Reason', page)
 
     # ---- conversation tracking
 
