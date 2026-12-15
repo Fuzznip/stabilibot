@@ -35,6 +35,7 @@ Anyone holding a configured staff role.
 |---|---|
 | `/trial start trialist:@Player channel:#their-channel` | Start a trial by hand. Normally not needed: accepting the application on the website starts it. Use it for members accepted before this was enabled. |
 | `/trial close trialist:@Player outcome:accepted` | Give the verdict; the trial ends at once. `accepted`: they are welcomed, become a Quester when the trial period ends, and staff are pinged then to set the in-game rank. `declined` needs `reason:` (5–1000 characters, shown to the trialist): they are told why and leave the clan. Either way the channel stays open 24 hours after that, then is saved to the transcripts channel and deleted. `withdrawn` only records the outcome. |
+| `/trial undo trialist:@Player` | Take back a verdict given by mistake: an approval before the promotion has happened, or a withdrawal. The trial opens again as it was; if the trialist was already told the verdict, they are told it was a mistake. A failed trial cannot be undone. |
 
 Running the board itself is done on the website's Trials page: pausing and
 resuming, a problem the bot has found with its channels, and messages that did
