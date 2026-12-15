@@ -32,6 +32,9 @@ ACTIVITY_INTERVAL = 600
 RECOMMENDATIONS = {'recommend': 'Vouch', 'more_time': 'Needs more time', 'concern': 'Concern'}
 # Saving a long channel and uploading it takes longer than posting a message.
 ARCHIVE_TIMEOUT = 200
+# Where a new Quester is pointed for further ranks: the requirements channel and the site's rank-up form.
+RANK_REQUIREMENTS = 'https://discord.com/channels/519627285503148032/1171169057685393500'
+SITE_URL = 'https://stabilityosrs.com'
 
 
 def transcript_channel_id():
@@ -308,7 +311,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
             raise RuleError('Bot needs Manage Channels in the trial channel to close it.')
         return channel
 
-    async def archive(self,t,footer,keep):
+    async def archive(self,t,keep):
         """Save the trial channel to the transcripts channel, then delete it."""
         guild=self.bot.get_guild(self.cfg.guild_id)
         target=transcript_channel_id()
@@ -327,7 +330,6 @@ class Runtime(commands.Cog, name='TrialBoard'):
         embed.add_field(name='Verdict',value=verdict)
         if t.get('reason'):
             embed.add_field(name='Reason',value=safe(t['reason'])[:1024],inline=False)
-        embed.set_footer(text=footer)
         # Saved first: if the upload fails the channel is left alone.
         msg=await destination.send(embed=embed,file=discord.File(io.BytesIO(page.encode('utf-8')),filename=f'{channel.name}.html'),
                                    allowed_mentions=discord.AllowedMentions.none())
@@ -417,13 +419,11 @@ class Runtime(commands.Cog, name='TrialBoard'):
         dest=data.get('dest') or {'card':'queue','vouch':'staff','staff':'staff'}.get(kind,'trial')
         trialist,volunteers=t['applicant'],t['volunteers']
         mentions,roles,embed=[],[],self.card(t)
-        footer=f"Trial {t['id']} · delivery {job['id']}"
 
         if kind=='archive':
-            return await self.archive(t,footer,(queue.id,staff.id))
+            return await self.archive(t,(queue.id,staff.id))
         if kind=='card':
             embed.description='Pick this up with `/trial join` or on the website, then say hello in their channel.'
-            embed.set_footer(text=footer)
             if t['status'] in ('closed','cancelled'):
                 embed.description=None
             if t['card']:
@@ -483,7 +483,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
             elif kind=='promoted':
                 mentions=[trialist]
                 text=(f"<@{trialist}>, your trial period is over and you are now a Quester. Congratulations! "
-                      f"Staff have been asked to set your rank in game. This channel stays open {closing(t)}, then it will be closed.")
+                      f"Staff have been asked to set your rank in game. For further ranks, see the requirements in {RANK_REQUIREMENTS} "
+                      f"and apply for a rank up at {SITE_URL}. This channel stays open {closing(t)}, then it will be closed.")
             else:
                 text=mention([trialist,*volunteers])+' '+{
                     'quiet':'It has been quiet here for a few days. Have you found a time to play together?',
@@ -492,7 +493,6 @@ class Runtime(commands.Cog, name='TrialBoard'):
                     'closing':f"This trial ends {stamp(t['deadline'],'R')}. If there is still something to do, now is the time."
                 }[data['event']]
             embed=discord.Embed(description=text,color=COLOR)
-            embed.set_footer(text=footer)
             if t['channel'] is None:
                 target=await self.member(queue.guild,trialist)
                 msg=await target.send(embed=embed)
@@ -514,7 +514,6 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 except discord.NotFound:
                     pass   # they left the server; nothing to take away
             self.channels.add(channel.id)
-        embed.set_footer(text=footer)
         content=' '.join([*(f'<@&{r}>' for r in roles),mention(mentions)]).strip() or None
         msg=await channel.send(content,embed=embed,
                                allowed_mentions=discord.AllowedMentions(everyone=False,

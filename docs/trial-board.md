@@ -95,8 +95,7 @@ Trials page. It rechecks every 30 seconds and carries on by itself once fixed.
 The bot polls every 30 seconds for one message at a time. If the backend is
 down nothing is sent and nothing is retried blindly. A send that may or may not
 have landed is marked uncertain and blocks that trial's later messages until
-staff check the channel and, on the Trials page, send it again or drop it. Each
-message carries the footer `Trial N · delivery J` to look for. Before posting a quiet
+staff check the channel and, on the Trials page, send it again or drop it. Before posting a quiet
 reminder the bot reads the channel; if people did talk while it was offline it
 reports that and drops the reminder.
 
