@@ -232,6 +232,9 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         embed = self.staff.send.call_args.kwargs['embed']
         self.assertNotIn('@everyone', embed.description.replace('@​everyone', ''))
         self.assertEqual(embed.fields[2].value, 'Concern')
+        self.assertTrue(embed.title.startswith('Private vouch'))
+        await self.deliver('vouch', feedback=feedback, feedback_id=1, edited=True)
+        self.assertTrue(self.staff.send.call_args.kwargs['embed'].title.startswith('Updated vouch'))
 
     async def test_card_is_posted_once_then_edited(self):
         self.assertEqual(await self.deliver('card'), (555, 100))

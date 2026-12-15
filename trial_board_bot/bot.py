@@ -436,7 +436,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
         elif kind=='vouch':
             channel=staff
             feedback=context['feedback']
-            embed=discord.Embed(title=f"Private vouch · trial #{t['id']}",color=COLOR,description=safe(feedback['notes']))
+            label='Updated vouch' if data.get('edited') else 'Private vouch'
+            embed=discord.Embed(title=f"{label} · trial #{t['id']}",color=COLOR,description=safe(feedback['notes']))
             embed.add_field(name='Trialist',value=f"<@{trialist}>")
             embed.add_field(name='From',value=f"<@{feedback['author']}>")
             embed.add_field(name='Recommendation',value=RECOMMENDATIONS[feedback['recommendation']])
