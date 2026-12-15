@@ -14,7 +14,7 @@ import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-from cogs.tickets import TicketPanel, find_ticket_channel, post_panel
+from cogs.tickets import STAFF_ROLE, TicketPanel, find_ticket_channel, post_panel
 
 load_dotenv()
 
@@ -179,11 +179,19 @@ class RsnModal(discord.ui.Modal):
         renamed = await set_nickname(member, rsn)
         nickname_note = f" Your nickname is now `{rsn}`." if renamed else ""
         if total < MIN_TOTAL_LEVEL:
-            await interaction.followup.send(
+            result = (
                 f"You're verified.{nickname_note} However, `{rsn}` has a total level of {total}, and the clan "
-                f"needs {MIN_TOTAL_LEVEL} to join, so you don't meet the minimum requirements yet.", ephemeral=True)
+                f"needs {MIN_TOTAL_LEVEL} to join, so you don't meet the minimum requirements yet.")
         else:
-            await interaction.followup.send(f"You're verified. Welcome!{nickname_note}", ephemeral=True)
+            result = f"You're verified. Welcome!{nickname_note}"
+        await interaction.followup.send(result, ephemeral=True)
+        if interaction.channel.overwrites_for(interaction.guild.default_role).view_channel is False:
+            # The verify channel is hidden from verified members, so the reply above
+            # vanishes with it. Repeat it in a DM, if they accept DMs.
+            try:
+                await member.send(result)
+            except discord.HTTPException:
+                pass
         await log(
             interaction.guild,
             f"{member.mention} verified as looking for a clan. RSN: `{rsn}`, total level {total}"
@@ -325,7 +333,13 @@ class Verify(commands.Cog):
         name="verify-panel", description="Staff: post the verification buttons in this channel",
         guild_ids=[GUILD_ID], default_member_permissions=discord.Permissions(manage_guild=True))
     async def verify_panel(self, ctx):
-        await post_panel(ctx, "**Welcome!** Pick one to get access to the server.", VerifyPanel())
+        # Once verified there is nothing left to do here, so only the unverified
+        # (and staff) see the channel. Without the role the gate is inert: leave it visible.
+        unverified = get_role(ctx.guild, UNVERIFIED_ROLE)
+        visible_to = [role for role in (unverified, get_role(ctx.guild, STAFF_ROLE)) if role is not None]
+        await post_panel(
+            ctx, "**Welcome!** Pick one to get access to the server.", VerifyPanel(),
+            only_visible_to=visible_to if unverified is not None else None)
 
     @tasks.loop(minutes=10)
     async def sweep(self):
