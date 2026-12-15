@@ -64,21 +64,38 @@ async def log(guild, text):
         print(f"[tickets] {text} (log channel failed: {error})")
 
 
-async def post_panel(ctx, text, view):
-    """Post a button panel in the command's channel and turn off emoji reactions there."""
+async def post_panel(ctx, text, view, only_visible_to=None):
+    """Post a button panel in the command's channel and turn off emoji reactions there.
+
+    With `only_visible_to` (a list of roles), the channel is also hidden from
+    everyone except those roles and the bot.
+    """
     channel = ctx.channel
     await channel.send(text, view=view)
     everyone = ctx.guild.default_role
-    overwrite = channel.overwrites_for(everyone)  # keep whatever else is set for @everyone
-    overwrite.add_reactions = False
+    reason = "Button panel channel"
     try:
-        await channel.set_permissions(everyone, overwrite=overwrite, reason="Button panel channel: no reactions")
+        if only_visible_to:
+            # Grant before hiding, so the bot never locks itself out.
+            for target in (ctx.guild.me, *only_visible_to):
+                overwrite = channel.overwrites_for(target)
+                overwrite.view_channel = True
+                await channel.set_permissions(target, overwrite=overwrite, reason=reason)
+        overwrite = channel.overwrites_for(everyone)  # keep whatever else is set for @everyone
+        overwrite.add_reactions = False
+        if only_visible_to:
+            overwrite.view_channel = False
+        await channel.set_permissions(everyone, overwrite=overwrite, reason=reason)
     except discord.HTTPException:
         await ctx.respond(
-            "Posted, but I couldn't turn off reactions here. Give me Manage Permissions in this channel "
-            "and run the command again, or deny Add Reactions for @everyone by hand.", ephemeral=True)
+            "Posted, but I couldn't change this channel's permissions. Give me Manage Permissions in this "
+            "channel and run the command again, or set the permissions by hand.", ephemeral=True)
         return
-    await ctx.respond("Posted. Reactions are now off in this channel.", ephemeral=True)
+    if only_visible_to:
+        names = ", ".join(f"`{role.name}`" for role in only_visible_to)
+        await ctx.respond(f"Posted. Reactions are off, and only {names} can see this channel now.", ephemeral=True)
+    else:
+        await ctx.respond("Posted. Reactions are now off in this channel.", ephemeral=True)
 
 
 class TicketPanel(discord.ui.View):

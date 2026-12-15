@@ -100,12 +100,31 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
         await verify.VerifyPanel().friend.callback(interaction)
         self.assertIsInstance(interaction.response.send_modal.call_args.args[0], verify.FriendModal)
 
-    def rsn_submit(self, newcomer, rsn=" Zezima "):
+    def rsn_submit(self, newcomer, rsn=" Zezima ", channel_hidden=False):
         modal = verify.RsnModal()
         modal.rsn.value = rsn
-        interaction = SimpleNamespace(guild=guild([newcomer]), user=newcomer, followup=SimpleNamespace(send=AsyncMock()),
+        channel = MagicMock()
+        channel.overwrites_for.return_value = discord.PermissionOverwrite(view_channel=False if channel_hidden else None)
+        interaction = SimpleNamespace(guild=guild([newcomer]), user=newcomer, channel=channel,
+                                      followup=SimpleNamespace(send=AsyncMock()),
                                       response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()))
         return modal, interaction
+
+    async def test_result_is_also_sent_by_dm_when_the_verify_channel_is_hidden(self):
+        for hidden in (False, True):
+            newcomer = member(1, [UNVERIFIED])
+            modal, interaction = self.rsn_submit(newcomer, channel_hidden=hidden)
+            with patch.object(verify, "hiscores_total", AsyncMock(return_value=1000)):
+                await modal.callback(interaction)
+            self.assertEqual(newcomer.send.await_count, 1 if hidden else 0)
+        self.assertEqual(newcomer.send.call_args.args[0], interaction.followup.send.call_args.args[0])
+
+        newcomer = member(1, [UNVERIFIED])  # DMs closed: still verifies
+        newcomer.send.side_effect = discord.Forbidden(MagicMock(status=403), "cannot send messages to this user")
+        modal, interaction = self.rsn_submit(newcomer, channel_hidden=True)
+        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
+            await modal.callback(interaction)
+        newcomer.add_roles.assert_awaited_once()
 
     async def test_rsn_submit_swaps_roles_and_sets_nickname(self):
         newcomer = member(1, [UNVERIFIED])
@@ -307,9 +326,8 @@ class TicketTests(unittest.IsolatedAsyncioTestCase):
     async def test_panel_commands_turn_off_reactions_in_their_channel(self):
         for cog, command, view in ((tickets.Tickets(MagicMock()), "ticket_panel", tickets.TicketPanel),
                                    (verify.Verify(MagicMock()), "verify_panel", verify.VerifyPanel)):
-            existing = discord.PermissionOverwrite(send_messages=False)
             channel = MagicMock(send=AsyncMock(), set_permissions=AsyncMock())
-            channel.overwrites_for.return_value = existing
+            channel.overwrites_for.side_effect = lambda target: discord.PermissionOverwrite(send_messages=False)
             ctx = SimpleNamespace(channel=channel, guild=guild(), respond=AsyncMock())
             await getattr(cog, command).callback(cog, ctx)
             self.assertIsInstance(channel.send.call_args.kwargs["view"], view)
@@ -318,6 +336,25 @@ class TicketTests(unittest.IsolatedAsyncioTestCase):
             self.assertIs(overwrite.add_reactions, False)
             self.assertIs(overwrite.send_messages, False)  # existing settings survive
 
+    async def panel_permissions(self, cog, command, g):
+        channel = MagicMock(send=AsyncMock(), set_permissions=AsyncMock())
+        channel.overwrites_for.side_effect = lambda target: discord.PermissionOverwrite()
+        await getattr(cog, command).callback(cog, SimpleNamespace(channel=channel, guild=g, respond=AsyncMock()))
+        return [(call.args[0], call.kwargs["overwrite"].view_channel) for call in channel.set_permissions.call_args_list]
+
+    async def test_verify_channel_is_hidden_from_verified_members(self):
+        g = guild()
+        # The bot and the roles that keep access are granted before @everyone loses it.
+        self.assertEqual(await self.panel_permissions(verify.Verify(MagicMock()), "verify_panel", g),
+                         [(g.me, True), (UNVERIFIED, True), (STAFF, True), (EVERYONE, False)])
+        # The ticket panel channel stays visible to everyone.
+        self.assertEqual(await self.panel_permissions(tickets.Tickets(MagicMock()), "ticket_panel", g),
+                         [(EVERYONE, None)])
+        # Without the Unverified role the gate is inert, so nothing is hidden.
+        g.roles = [EVERYONE, STAFF]
+        self.assertEqual(await self.panel_permissions(verify.Verify(MagicMock()), "verify_panel", g),
+                         [(EVERYONE, None)])
+
     async def test_panel_is_still_posted_when_reactions_cannot_be_turned_off(self):
         channel = MagicMock(send=AsyncMock(), set_permissions=AsyncMock(
             side_effect=discord.Forbidden(MagicMock(status=403), "missing permissions")))
@@ -325,7 +362,7 @@ class TicketTests(unittest.IsolatedAsyncioTestCase):
         ctx = SimpleNamespace(channel=channel, guild=guild(), respond=AsyncMock())
         await tickets.post_panel(ctx, "text", tickets.TicketPanel())
         channel.send.assert_awaited_once()
-        self.assertIn("couldn't turn off reactions", ctx.respond.call_args.args[0])
+        self.assertIn("couldn't change this channel's permissions", ctx.respond.call_args.args[0])
 
     async def test_double_click_opens_one_ticket(self):
         opener = member(1)
