@@ -86,7 +86,7 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands_are_the_light_helper_set(self):
         commands = {c.name: c for c in self.bot.pending_application_commands}
         self.assertEqual({c.name for c in commands['trial'].subcommands},
-                         {'join', 'leave', 'vouch', 'list', 'status', 'start', 'close'})
+                         {'join', 'leave', 'vouch', 'list', 'status', 'start', 'close', 'undo'})
         # Pausing, resuming and failed messages are staff's business on the website.
         self.assertNotIn('board', commands)
 
@@ -377,6 +377,22 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.guard.assert_awaited_once_with(ctx.interaction, True, False)   # staff only
         self.client.call.assert_awaited_once_with('close', author, applicant=1, outcome='declined', reason='Never turned up.')
         self.assertIn('until <t:1800086400:f>', ctx.respond.call_args.args[0])
+
+    async def test_undo_command_is_staff_only(self):
+        self.client.call.return_value = trial()
+        ctx, author = await self.run_command('undo', SimpleNamespace(id=1))
+        self.runtime.guard.assert_awaited_once_with(ctx.interaction, True, False)
+        self.client.call.assert_awaited_once_with('undo', author, applicant=1)
+        self.assertIn('Verdict undone', ctx.respond.call_args.args[0])
+
+    async def test_undone_verdict_is_corrected_for_the_trialist_and_staff(self):
+        await self.deliver('undone', t=trial())
+        content, text, pinged = self.said(self.channel)
+        self.assertEqual(pinged, [1])
+        self.assertIn('given by mistake', text)
+        self.assertIn('runs until <t:2000000000:D>', text)
+        await self.deliver('staff', t=trial(), event='undone')
+        self.assertIn('undid the verdict', self.said(self.staff)[1])
 
     def test_empty_transcript_still_renders(self):
         page = render_html('Trial #3', [('Verdict', 'Failed'), ('Reason', None)], [])

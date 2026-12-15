@@ -285,6 +285,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
         if event=='promoted':
             return (f"{who} passed their trial and is now a Quester on the website and in Discord. "
                     '**They still need the Quester rank in game.**')
+        if event=='undone':
+            return f"Staff undid the verdict on this trial. {who}'s trial is open again and ends {stamp(t['deadline'],'R')}."
         if event=='not_promoted':
             return f"The trial for {who} was approved, but they are no longer a Trialist in the clan, so their rank was left alone."
         if t['outcome']=='accepted':
@@ -480,6 +482,11 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 else:
                     when=f"when your trial period ends, {stamp(t['deadline'],'F')}" if t['deadline']>time.time() else 'shortly'
                     text=f"Your trial has been approved. Welcome to Stability, <@{trialist}>! You will become a Quester {when}."
+            elif kind=='undone':
+                # Corrects a verdict that pinged them, so it pings them too.
+                mentions=[trialist]
+                text=(f"<@{trialist}>, sorry, that verdict was given by mistake and has been taken back. "
+                      f"Your trial is still going and runs until {stamp(t['deadline'],'D')}.")
             elif kind=='promoted':
                 mentions=[trialist]
                 text=(f"<@{trialist}>, your trial period is over and you are now a Quester. Congratulations! "
@@ -597,6 +604,13 @@ def attach_to_bot(bot, cfg, client, standalone=False):
             'declined':(f"Trial failed. They are told why and are out of the clan. Their channel stays open {closing(t)}, "
                         'then it is saved to transcripts and deleted.'),
         }.get(outcome,'Outcome recorded. Nothing else was changed.'),ephemeral=True)
+
+    @trial.command(name='undo',description='Staff: take back an approval (before the promotion) or a withdrawal given by mistake')
+    async def undo(ctx,trialist:discord.Member):
+        await command_guard(ctx,staff=True)
+        t=await client.call('undo',ctx.author,applicant=trialist.id)
+        await ctx.respond(f"Verdict undone. Trial #{t['id']} is open again; if they were told the verdict, they are told it was a mistake.",
+                          ephemeral=True)
 
     async def trial_command_error(ctx,error):
         original=getattr(error,'original',error)
