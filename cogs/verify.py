@@ -14,7 +14,7 @@ import discord
 from discord.ext import commands, tasks
 from dotenv import load_dotenv
 
-from cogs.tickets import TicketPanel, find_ticket_channel
+from cogs.tickets import TicketPanel, find_ticket_channel, post_panel
 
 load_dotenv()
 
@@ -325,9 +325,7 @@ class Verify(commands.Cog):
         name="verify-panel", description="Staff: post the verification buttons in this channel",
         guild_ids=[GUILD_ID], default_member_permissions=discord.Permissions(manage_guild=True))
     async def verify_panel(self, ctx):
-        await ctx.channel.send(
-            "**Welcome!** Pick one to get access to the server.", view=VerifyPanel())
-        await ctx.respond("Posted.", ephemeral=True)
+        await post_panel(ctx, "**Welcome!** Pick one to get access to the server.", VerifyPanel())
 
     @tasks.loop(minutes=10)
     async def sweep(self):
