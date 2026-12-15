@@ -286,13 +286,133 @@ class TicketTests(unittest.IsolatedAsyncioTestCase):
         g.create_text_channel.assert_not_awaited()
         self.assertIn("#ticket-newbie", interaction.response.send_message.call_args.args[0])
 
-    async def test_only_opener_or_staff_can_close(self):
+    def setUp(self):
+        tickets.close_requests.clear()
+        for name, value in (("TRANSCRIPT_CHANNEL_ID", 0), ("LOG_CHANNEL_ID", 0)):  # ignore any local .env
+            patcher = patch.object(tickets, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def ticket_channel(self, g, messages=(), id=50):
+        async def history(limit=None, oldest_first=None):
+            for message in messages:
+                yield message
+        return SimpleNamespace(id=id, topic=tickets.ticket_topic(1), name="ticket-newbie", guild=g,
+                               delete=AsyncMock(), history=history)
+
+    def message(self, author_id, name, text, attachments=(), embeds=()):
+        return SimpleNamespace(created_at=NOW, author=SimpleNamespace(id=author_id, display_name=name),
+                               clean_content=text, attachments=list(attachments), embeds=list(embeds))
+
+    async def test_panel_commands_turn_off_reactions_in_their_channel(self):
+        for cog, command, view in ((tickets.Tickets(MagicMock()), "ticket_panel", tickets.TicketPanel),
+                                   (verify.Verify(MagicMock()), "verify_panel", verify.VerifyPanel)):
+            existing = discord.PermissionOverwrite(send_messages=False)
+            channel = MagicMock(send=AsyncMock(), set_permissions=AsyncMock())
+            channel.overwrites_for.return_value = existing
+            ctx = SimpleNamespace(channel=channel, guild=guild(), respond=AsyncMock())
+            await getattr(cog, command).callback(cog, ctx)
+            self.assertIsInstance(channel.send.call_args.kwargs["view"], view)
+            self.assertIs(channel.set_permissions.call_args.args[0], EVERYONE)
+            overwrite = channel.set_permissions.call_args.kwargs["overwrite"]
+            self.assertIs(overwrite.add_reactions, False)
+            self.assertIs(overwrite.send_messages, False)  # existing settings survive
+
+    async def test_panel_is_still_posted_when_reactions_cannot_be_turned_off(self):
+        channel = MagicMock(send=AsyncMock(), set_permissions=AsyncMock(
+            side_effect=discord.Forbidden(MagicMock(status=403), "missing permissions")))
+        channel.overwrites_for.return_value = discord.PermissionOverwrite()
+        ctx = SimpleNamespace(channel=channel, guild=guild(), respond=AsyncMock())
+        await tickets.post_panel(ctx, "text", tickets.TicketPanel())
+        channel.send.assert_awaited_once()
+        self.assertIn("couldn't turn off reactions", ctx.respond.call_args.args[0])
+
+    async def test_double_click_opens_one_ticket(self):
+        opener = member(1)
+        opener.name = "newbie"
+        g = guild([opener])
+        second = self.click(opener, g, SimpleNamespace(category=None))
+
+        async def create(*args, **kwargs):  # the second click lands while the channel is being created
+            await tickets.TicketPanel().open.callback(second)
+            return MagicMock(send=AsyncMock(), mention="#ticket-newbie")
+        g.create_text_channel = AsyncMock(side_effect=create)
+        await tickets.TicketPanel().open.callback(self.click(opener, g, SimpleNamespace(category=None)))
+        self.assertEqual(g.create_text_channel.await_count, 1)
+        self.assertTrue(second.response.send_message.call_args.kwargs["ephemeral"])
+        self.assertEqual(tickets.opening, set())
+
+    async def test_only_staff_can_close(self):
         opener, stranger, staff, admin = member(1), member(2, [GUEST]), member(3, [STAFF]), member(4)
         g = guild([opener, stranger, staff, admin])
-        for clicker, manage, allowed in ((stranger, False, False), (opener, False, True), (staff, False, True), (admin, True, True)):
-            channel = SimpleNamespace(topic=tickets.ticket_topic(1), name="ticket-newbie", delete=AsyncMock())
+        for clicker, manage, allowed in ((stranger, False, False), (opener, False, False), (staff, False, True), (admin, True, True)):
+            channel = self.ticket_channel(g)
             await tickets.TicketView().close.callback(self.click(clicker, g, channel, manage_channels=manage))
             self.assertEqual(channel.delete.await_count, 1 if allowed else 0, clicker.id)
+
+    async def test_opener_pressing_close_pings_staff_once_per_cooldown(self):
+        opener, stranger = member(1), member(2, [GUEST])
+        g = guild([opener, stranger])
+        channel = self.ticket_channel(g)
+        with patch.object(discord.utils, "utcnow", return_value=NOW):
+            first = self.click(opener, g, channel)
+            await tickets.TicketView().close.callback(first)
+            again = self.click(opener, g, channel)
+            await tickets.TicketView().close.callback(again)
+            other = self.click(stranger, g, channel)
+            await tickets.TicketView().close.callback(other)
+        ping = first.response.send_message.call_args
+        self.assertIn(STAFF.mention, ping.args[0])
+        self.assertEqual(ping.kwargs["allowed_mentions"].roles, [STAFF])
+        self.assertFalse(ping.kwargs.get("ephemeral", False))
+        for quiet in (again, other):  # repeat presses and non-openers never ping
+            self.assertTrue(quiet.response.send_message.call_args.kwargs["ephemeral"])
+            self.assertNotIn(STAFF.mention, quiet.response.send_message.call_args.args[0])
+        with patch.object(discord.utils, "utcnow", return_value=NOW + tickets.CLOSE_REQUEST_COOLDOWN):
+            later = self.click(opener, g, channel)
+            await tickets.TicketView().close.callback(later)
+        self.assertIn(STAFF.mention, later.response.send_message.call_args.args[0])
+        channel.delete.assert_not_awaited()
+
+    async def test_close_saves_a_transcript_before_deleting(self):
+        staff = member(3, [STAFF])
+        staff.display_name = "Mod"
+        g = guild([staff])
+        transcripts = SimpleNamespace(id=900, send=AsyncMock())
+        g.get_channel.side_effect = lambda id: transcripts if id == 900 else None
+        channel = self.ticket_channel(g, [
+            self.message(1, "newbie", "I can't verify", attachments=[SimpleNamespace(filename="stats.png")]),
+            self.message(3, "Mod", "Sorted, you're in"),
+        ])
+        order = MagicMock()
+        order.attach_mock(transcripts.send, "send")
+        order.attach_mock(channel.delete, "delete")
+        with patch.object(tickets, "TRANSCRIPT_CHANNEL_ID", 900):
+            await tickets.TicketView().close.callback(self.click(staff, g, channel))
+        self.assertEqual([call[0] for call in order.mock_calls], ["send", "delete"])
+        sent = transcripts.send.call_args
+        self.assertIn("<@1>", sent.args[0])
+        self.assertIn("2 messages", sent.args[0])
+        self.assertEqual(sent.kwargs["file"].filename, "ticket-newbie.txt")
+        text = sent.kwargs["file"].fp.read().decode("utf-8")
+        self.assertIn("[2026-06-01 00:00:00 UTC] newbie (1): I can't verify", text)
+        self.assertIn("[attachment: stats.png]", text)
+        self.assertLess(text.index("I can't verify"), text.index("Sorted, you're in"))
+        self.assertIn("Closed by Mod (3)", text)
+
+    async def test_ticket_stays_open_when_the_transcript_cannot_be_saved(self):
+        staff = member(3, [STAFF])
+        g = guild([staff])
+        transcripts = SimpleNamespace(id=900, send=AsyncMock(
+            side_effect=discord.Forbidden(MagicMock(status=403), "missing permissions")))
+        for found in (transcripts, None):  # send refused, channel missing
+            g.get_channel.side_effect = lambda id: found
+            channel = self.ticket_channel(g)
+            interaction = self.click(staff, g, channel)
+            with patch.object(tickets, "TRANSCRIPT_CHANNEL_ID", 900):
+                await tickets.TicketView().close.callback(interaction)
+            channel.delete.assert_not_awaited()
+            self.assertIn("left open", interaction.followup.send.call_args.args[0])
 
     async def test_close_ignores_non_ticket_channels(self):
         channel = SimpleNamespace(topic="general chat", name="general", delete=AsyncMock())
