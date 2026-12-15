@@ -34,6 +34,7 @@ from cogs.tickets import Tickets
 from cogs.checkin import Checkin
 from cogs.cron_application_digest import ApplicationDigest
 from cogs.clan_roster import ClanRoster
+from cogs.departures import Departures
 from cogs.trial_board import setup as setup_trial_board
 
 class Stabilibot(commands.Bot):
@@ -74,6 +75,7 @@ bot.add_cog(Tickets(bot))
 bot.add_cog(Checkin(bot))
 bot.add_cog(ApplicationDigest(bot))
 bot.add_cog(ClanRoster(bot))
+bot.add_cog(Departures(bot))
 setup_trial_board(bot)
 
 bot.run(os.getenv("TOKEN"))
