@@ -32,6 +32,7 @@ from cogs.staff_sync import StaffSync
 from cogs.verify import Verify
 from cogs.tickets import Tickets
 from cogs.checkin import Checkin
+from cogs.cron_application_digest import ApplicationDigest
 from cogs.trial_board import setup as setup_trial_board
 
 class Stabilibot(commands.Bot):
@@ -70,6 +71,7 @@ bot.add_cog(StaffSync(bot))
 bot.add_cog(Verify(bot))
 bot.add_cog(Tickets(bot))
 bot.add_cog(Checkin(bot))
+bot.add_cog(ApplicationDigest(bot))
 setup_trial_board(bot)
 
 bot.run(os.getenv("TOKEN"))
