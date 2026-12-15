@@ -30,36 +30,42 @@ website. See [the commands](trial-board-commands.md).
 
 ## Roles
 
-- **Trial board**: anyone holding a role in `volunteer_role_ids`. Giving or
-  removing that role in Discord is the whole process. The bot tells the backend
-  as it happens and sends the full list on startup.
-- **Staff**: anyone holding a role in `staff_role_ids`. Separately,
+- **Trial board**: anyone holding one of the Trial Board roles chosen in the
+  website's settings. Giving or removing that role in Discord is the whole
+  process. The bot tells the backend as it happens and sends the full list on
+  startup and whenever the chosen roles change.
+- **Staff**: anyone holding one of the staff roles chosen there. Separately,
   `cogs/staff_sync.py` makes holders of the `Staff` role admins on the website.
 
 ## Configure
 
 1. Deploy the backend and let its migrations run. See its `docs/trial-board.md`.
-2. Backend env: `TRIAL_BOARD_GUILD_ID`, `TRIAL_BOARD_QUEUE_CHANNEL_ID`,
-   `TRIAL_BOARD_STAFF_CHANNEL_ID`, `TRIAL_BOARD_STAFF_ROLE_IDS`,
-   `TRIAL_BOARD_VOLUNTEER_ROLE_IDS`, `TRIAL_BOARD_API_KEY`.
-3. Copy `trial_board_bot/config.example.toml` to `private/trial-board.toml` and
-   fill in the same IDs. A mismatch with the backend stops delivery.
-4. Bot env: `BACKEND_URL`, `BACKEND_API_KEY`, the same `TRIAL_BOARD_API_KEY`.
-5. Channels: a private queue channel (staff and trial board roles) and a
+2. Backend env: `TRIAL_BOARD_GUILD_ID` (the same server as the bot's
+   `GUILD_ID`) and `TRIAL_BOARD_API_KEY`.
+3. Bot env: `GUILD_ID`, `BACKEND_URL`, `BACKEND_API_KEY`, the same
+   `TRIAL_BOARD_API_KEY`.
+4. Channels: a private queue channel (staff and trial board roles) and a
    private staff channel (staff roles only). `@everyone` must not see either.
-6. Permissions: View Channel, Send Messages, Embed Links and Read Message
+5. Permissions: View Channel, Send Messages, Embed Links and Read Message
    History in those channels and in trial channels, plus **Manage Permissions
    on the trial channels** so Trial Board members can be added and removed.
-7. Set `TRIAL_BOARD_ENABLED=true` on both services and `enabled = true` in the
-   TOML, and restart. The board is then running; there is nothing to resume,
-   now or after later restarts.
+6. Set `TRIAL_BOARD_ENABLED=true` on both services and restart.
+7. On the website, a staff member opens Trials, then Settings, picks the two
+   channels and the roles, and saves. The board is then running; there is
+   nothing to resume, now or after later restarts.
+
+The bot keeps no settings of its own. There is no config file: the channels,
+roles and reminder timings are stored by the backend and handed to the bot on
+every poll, so a change saved on the website applies within about 30 seconds
+and survives redeploys. The bot's `/channels` and `/roles` HTTP endpoints give
+the settings page names to choose from.
 
 Staff run the board from the website's Trials page, not from Discord: that is
 where they see problems, deal with messages that did not send, and can pause
 everything in an emergency.
 
 Channel checks fail closed: if a role or member who should not see the queue or
-staff channel can, or the bot's IDs disagree with the backend's, the bot sends
+staff channel can, or the backend is set up for a different server, the bot sends
 nothing and reports the reason to the backend, which shows it to staff on the
 Trials page. It rechecks every 30 seconds and carries on by itself once fixed.
 

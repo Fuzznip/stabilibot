@@ -698,6 +698,28 @@ class V1(commands.Cog):
                     })
             return {"channels": channels}
 
+        @self.router.get("/roles")
+        async def list_roles(request: Request, response: Response, token: str = None):
+            """Roles people can be given, highest first, for picking roles on the website."""
+            if token != os.getenv("API_TOKEN"):
+                logger.warning("Invalid token provided to list_roles endpoint")
+                response.status_code = 401
+                return {"error": "Invalid token"}
+
+            guild = self.bot.get_guild(int(os.getenv("GUILD_ID")))
+            if not guild:
+                logger.error("Guild not found")
+                response.status_code = 500
+                return {"error": "Guild not found"}
+
+            roles = [
+                {"id": str(role.id), "name": role.name}
+                for role in sorted(guild.roles, key=lambda role: role.position, reverse=True)
+                # Not @everyone, and not the roles Discord manages for bots and boosters.
+                if not role.is_default() and not role.managed
+            ]
+            return {"roles": roles}
+
         @self.router.post("/scheduled-events")
         async def create_scheduled_event(request: Request, response: Response, event_request: ScheduledEventRequest):
             logger.info(f"Received request to create scheduled event: {event_request.name}")

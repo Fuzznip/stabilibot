@@ -13,6 +13,8 @@ from trial_board_bot.client import BackendUnavailable, RuleError
 
 REMOTE = dict(guild_id=1, queue_channel_id=100, staff_channel_id=200, staff_role_ids=[300],
               volunteer_role_ids=[400], quiet_days=3)
+# What the backend hands over at the start of every poll.
+BOOT = {'config': REMOTE, 'paused': False, 'channels': []}
 
 
 def trial(**changes):
@@ -41,7 +43,7 @@ class History:
 
 class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
-        self.cfg = Config(False, 1, 100, 200, [300], [400])
+        self.cfg = Config(1, 100, 200, [300], [400])
         self.client = SimpleNamespace(call=AsyncMock())
         self.bot, self.runtime = build_bot(self.cfg, self.client)
         self.sent = SimpleNamespace(id=555)
@@ -85,9 +87,31 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         # Pausing, resuming and failed messages are staff's business on the website.
         self.assertNotIn('board', commands)
 
-    async def test_example_config_fails_until_ids_set(self):
-        with self.assertRaises(RuleError):
-            Config.read('trial_board_bot/config.example.toml')
+    async def test_settings_come_from_the_backend_and_changes_apply_on_the_next_poll(self):
+        bot, runtime = build_bot(Config(1), self.client)     # all the bot knows at startup is its server
+        self.addAsyncCleanup(bot.close)
+        runtime.validate_channels = AsyncMock(return_value=(self.queue, self.staff))
+        runtime.roles_synced = True
+        self.client.call.side_effect = [BOOT, None, None]
+        await runtime.dispatch.coro(runtime)
+        self.assertEqual((runtime.cfg.queue_channel_id, runtime.cfg.staff_role_ids, runtime.cfg.volunteer_role_ids),
+                         (100, [300], [400]))
+        self.assertFalse(runtime.roles_synced)               # the board role was not known before
+        runtime.roles_synced = True
+
+        # Staff pick a different channel and board role on the website.
+        changed = dict(BOOT, config=dict(REMOTE, queue_channel_id=110, volunteer_role_ids=[401], quiet_days=5))
+        self.client.call.side_effect = [changed, None]
+        await runtime.dispatch.coro(runtime)
+        self.assertEqual((runtime.cfg.queue_channel_id, runtime.cfg.volunteer_role_ids, runtime.quiet_days), (110, [401], 5))
+        self.assertFalse(runtime.roles_synced)               # holders of the new role get sent
+
+    async def test_commands_wait_until_settings_have_arrived(self):
+        interaction = SimpleNamespace(guild=SimpleNamespace(id=1), user=self.member(10, [400]))
+        with self.assertRaisesRegex(RuleError, 'not ready'):
+            await self.runtime.guard(interaction)
+        self.runtime.ready = True
+        await self.runtime.guard(interaction)
 
     async def run_command(self, name, *args):
         group = next(c for c in self.bot.pending_application_commands if c.name == 'trial')
@@ -161,13 +185,12 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_quiet_reminder_is_dropped_if_people_talked_while_the_bot_was_away(self):
         recent = SimpleNamespace(author=SimpleNamespace(bot=False), created_at=datetime.fromtimestamp(time.time() - 3600, timezone.utc))
         self.channel.history = History([SimpleNamespace(author=SimpleNamespace(bot=True), created_at=datetime.now(timezone.utc)), recent])
-        self.runtime.ready = True
         self.runtime.problem = None
-        self.client.call.side_effect = [{'job': job('nudge', event='quiet', dest='trial'), 'trial': trial()}, {'tracked': True}, None, None]
+        self.client.call.side_effect = [BOOT, {'job': job('nudge', event='quiet', dest='trial'), 'trial': trial()}, {'tracked': True}, None, None]
         await self.runtime.dispatch.coro(self.runtime)
         self.channel.send.assert_not_awaited()
         calls = [(c.args[0], c.kwargs.get('status')) for c in self.client.call.call_args_list]
-        self.assertEqual(calls[:3], [('dispatch', None), ('activity', None), ('ack', 'cancelled')])
+        self.assertEqual(calls[:4], [('bootstrap', None), ('dispatch', None), ('activity', None), ('ack', 'cancelled')])
 
     async def test_old_chatter_does_not_stop_a_quiet_reminder(self):
         old = SimpleNamespace(author=SimpleNamespace(bot=False), created_at=datetime.fromtimestamp(time.time() - 4 * 86400, timezone.utc))
@@ -290,21 +313,23 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_channel_problem_holds_deliveries_and_clears_itself_once_fixed(self):
         self.runtime.validate_channels = AsyncMock(side_effect=RuleError('Trial staff channel: visible to @everyone.'))
+        self.client.call.side_effect = [BOOT, None, BOOT]
         await self.runtime.dispatch.coro(self.runtime)
         await self.runtime.dispatch.coro(self.runtime)
         # Said once, nothing dispatched, and no pause for staff to undo.
-        self.client.call.assert_awaited_once_with('problem', message='Trial staff channel: visible to @everyone.')
+        self.assertEqual([c.args[0] for c in self.client.call.call_args_list], ['bootstrap', 'problem', 'bootstrap'])
+        self.assertEqual(self.client.call.call_args_list[1].kwargs, {'message': 'Trial staff channel: visible to @everyone.'})
 
         self.client.call.reset_mock()
         self.runtime.validate_channels = AsyncMock(return_value=(self.queue, self.staff))
-        self.client.call.side_effect = [{'config': REMOTE, 'paused': False, 'channels': []}, None, None]
+        self.client.call.side_effect = [BOOT, None, None]
         await self.runtime.dispatch.coro(self.runtime)
         self.assertEqual([c.args[0] for c in self.client.call.call_args_list], ['bootstrap', 'problem', 'dispatch'])
         self.assertEqual(self.client.call.call_args_list[1].kwargs, {'message': None})
         self.assertTrue(self.runtime.ready)
 
-    async def test_mismatched_configuration_is_reported_not_paused(self):
-        self.client.call.side_effect = [{'config': dict(REMOTE, queue_channel_id=999), 'channels': []}, None]
+    async def test_backend_set_up_for_another_server_is_reported_not_paused(self):
+        self.client.call.side_effect = [{'config': dict(REMOTE, guild_id=999), 'channels': []}, None]
         await self.runtime.dispatch.coro(self.runtime)
         self.assertEqual([c.args[0] for c in self.client.call.call_args_list], ['bootstrap', 'problem'])
         self.assertFalse(self.runtime.ready)
@@ -316,10 +341,9 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIs(self.runtime.problem, False)
 
     async def test_lost_ack_never_resends_or_overwrites_sent_with_uncertain(self):
-        self.runtime.ready = True
         self.runtime.problem = None
         self.runtime.deliver = AsyncMock(return_value=(555, 100))
-        self.client.call.side_effect = [{'job': job('card'), 'trial': trial()}, BackendUnavailable('lost ack')]
+        self.client.call.side_effect = [BOOT, {'job': job('card'), 'trial': trial()}, BackendUnavailable('lost ack')]
         await self.runtime.dispatch.coro(self.runtime)
         self.runtime.deliver.assert_awaited_once()
         self.assertEqual([c.kwargs['status'] for c in self.client.call.call_args_list if c.args[0] == 'ack'], ['sent'])

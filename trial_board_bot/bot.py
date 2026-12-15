@@ -6,12 +6,11 @@ posts a few reminders. Board members and staff use the website or the helper
 commands below. The backend owns every rule; this module only translates.
 """
 import asyncio
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import json
 import logging
 import time
-import tomllib
 import uuid
 
 import discord
@@ -33,23 +32,17 @@ class Skip(Exception):
 
 @dataclass
 class Config:
-    enabled: bool
-    guild_id: int
-    queue_channel_id: int
-    staff_channel_id: int
-    staff_role_ids: list[int]
-    volunteer_role_ids: list[int]
+    """The server this bot runs in, and the channels and roles staff chose on the website.
 
-    @classmethod
-    def read(cls, path):
-        with open(path, 'rb') as f:
-            cfg = cls(**tomllib.load(f))
-        ids = [cfg.guild_id,cfg.queue_channel_id,cfg.staff_channel_id,*cfg.staff_role_ids,*cfg.volunteer_role_ids]
-        if not cfg.staff_role_ids or not cfg.volunteer_role_ids or any(type(i) is not int or i <= 0 for i in ids):
-            raise RuleError('Set real guild, channel and role IDs in your private config.')
-        if cfg.queue_channel_id == cfg.staff_channel_id or set(cfg.staff_role_ids) & set(cfg.volunteer_role_ids):
-            raise RuleError('Staff feedback must have a separate channel and staff roles.')
-        return cfg
+    Only the server is known at startup (GUILD_ID). Everything else is handed
+    over by the backend on each poll, so a change saved on the website applies
+    within a poll and there is no file here to keep in step.
+    """
+    guild_id: int
+    queue_channel_id: int = 0
+    staff_channel_id: int = 0
+    staff_role_ids: list[int] = field(default_factory=list)
+    volunteer_role_ids: list[int] = field(default_factory=list)
 
 
 def stamp(value, style='f'):
@@ -113,7 +106,6 @@ class Runtime(commands.Cog, name='TrialBoard'):
         self.channels = set()
         self.reported = {}
         self.quiet_days = 3
-        self.cycles = 0
         # The channel/configuration problem last reported to the backend: text,
         # None for "all clear", or False while nothing has been reported yet.
         self.problem = False
@@ -226,6 +218,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
             raise RuleError('Trial coordination is unloaded. Ask staff to review its configuration.')
         if not interaction.guild or interaction.guild.id != self.cfg.guild_id:
             raise RuleError('Use this command in the configured server.')
+        if not self.ready:
+            raise RuleError('The trial board is not ready yet. If this lasts, staff can check its settings on the website.')
         await self.validate_channels()
         if staff and not self.is_staff(interaction.user):
             raise RuleError('This action is for configured staff roles only.')
@@ -264,17 +258,19 @@ class Runtime(commands.Cog, name='TrialBoard'):
     # ---- startup and delivery loop
 
     async def restore(self):
+        """Take the settings staff saved on the website, and the trial channels to watch."""
         data = await self.client.call('bootstrap')
         remote = data['config']
-        for name in ('guild_id','queue_channel_id','staff_channel_id'):
-            if remote[name] != getattr(self.cfg,name):
-                raise RuleError('Bot and backend trial configuration do not match.')
-        for name in ('staff_role_ids','volunteer_role_ids'):
-            if set(remote[name]) != set(getattr(self.cfg,name)):
-                raise RuleError('Bot and backend trial roles do not match.')
+        if remote['guild_id'] != self.cfg.guild_id:
+            self.ready=False
+            raise RuleError('The backend is set up for a different Discord server than this bot.')
+        if set(remote['volunteer_role_ids']) != set(self.cfg.volunteer_role_ids):
+            # A different role now makes someone a board member: send its holders.
+            self.roles_synced = False
+        self.cfg.queue_channel_id,self.cfg.staff_channel_id = remote['queue_channel_id'],remote['staff_channel_id']
+        self.cfg.staff_role_ids,self.cfg.volunteer_role_ids = list(remote['staff_role_ids']),list(remote['volunteer_role_ids'])
         self.quiet_days = remote.get('quiet_days',3)
         self.channels = set(data.get('channels',[]))
-        await self.sync_roles()
         self.ready=True
 
     @commands.Cog.listener()
@@ -288,16 +284,15 @@ class Runtime(commands.Cog, name='TrialBoard'):
     async def dispatch(self):
         try:
             try:
+                # Every pass, so settings saved on the website apply within one poll.
+                await self.restore()
                 await self.validate_channels()
-                if not self.ready:
-                    await self.restore()
             except BackendUnavailable:
                 raise
             except RuleError as error:
-                # Hold every message while a board channel or the configuration is
+                # Hold every message while a board channel or the settings are
                 # wrong. Staff see why on the website; sending picks up by itself
                 # on the first pass after it is fixed.
-                self.ready=False
                 if error.args[0] != self.problem:
                     log.error('Trial deliveries are on hold: channel or configuration check failed.')
                 await self.report(error.args[0])
@@ -305,10 +300,6 @@ class Runtime(commands.Cog, name='TrialBoard'):
             await self.report(None)
             if not self.roles_synced:
                 await self.sync_roles()
-            self.cycles += 1
-            if self.cycles % 10 == 0:
-                # Trials started on the website appear here within a few minutes.
-                self.channels = set(await self.client.call('channels'))
             for _ in range(12):
                 context=await self.client.call('dispatch',worker=self.worker)
                 if context is None:
@@ -332,8 +323,6 @@ class Runtime(commands.Cog, name='TrialBoard'):
         except BackendUnavailable:
             log.error('Trial backend unavailable; no deliveries will be retried blindly.')
         except RuleError:
-            # The backend refused something mid-cycle; reconnect from scratch next pass.
-            self.ready=False
             log.error('Trial dispatcher was refused by the backend; will recheck next cycle')
         except Exception as error:
             log.error('Trial dispatcher failed (%s); will recheck next cycle',type(error).__name__)
