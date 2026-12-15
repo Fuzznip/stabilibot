@@ -278,6 +278,8 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         content, text, pinged = self.said(self.channel)
         self.assertEqual(pinged, [1])
         self.assertIn('you are now a Quester', text)
+        self.assertIn('1171169057685393500', text)
+        self.assertIn('https://stabilityosrs.com', text)
         self.assertIn('until <t:1900000000:f>', text)
 
         self.assertEqual(await self.deliver('staff', t=t, event='promoted'), (555, 200))
@@ -332,7 +334,7 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(list(self.runtime.closing_channel.call_args.args[1]), [100, 200, 777])
         sent = saved.send.call_args.kwargs
         self.assertEqual(sent['file'].filename, 'zezima-application.html')
-        self.assertEqual(sent['embed'].footer.text, 'Trial 3 · delivery 9')
+        self.assertFalse(getattr(sent['embed'].footer, 'text', None))
         self.assertIn('3 messages', sent['embed'].description)
         page = sent['file'].fp.read().decode('utf-8')
         self.assertIn('&lt;script&gt;alert(1)&lt;/script&gt;', page)
