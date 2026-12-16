@@ -1,138 +1,113 @@
-# Trial coordination: backend owns the workflow
+# Trial board: Discord side
 
-This update is paired with `Fuzznip/stabilisite-backend`. The backend stores all
-trial records in its existing PostgreSQL database. Stabilibot is the Discord UI
-and delivery transport: commands, modals, embeds, buttons and permission checks.
-There is no local trial SQLite database and no trial API on the bot's API server.
-Existing host commands, API routes, handlers, intents and cron jobs are preserved.
-Both services are disabled by default; the backend migration starts paused.
+Paired with `stabilisite-backend`, which owns all trial data and rules, and
+`stabilisite`, whose `/trials` pages are where board members and staff mostly
+work. Stabilibot delivers the messages, lets Trial Board members into trial channels,
+reports role changes and channel activity, and offers a few helper commands.
+Both services are off by default.
 
-## What lives where
+## What a trialist sees
 
-| Backend | Stabilibot |
-|---|---|
-| Volunteer approval and availability; timezone/DST validation | Reads the actual Discord member/roles for each interaction |
-| Trials, matching, capacity/overlap rules, proposal expiry and outcomes | Renders commands, forms, cards and private replies |
-| Reminder scheduling, durable outbox, leases, receipts and audit | Polls for a delivery, checks channel permissions, sends it, acknowledges it |
-| Feedback records; authorized participant/staff access | Sends feedback only to the configured staff channel |
-| Durable records identifying persistent buttons | Re-registers button handlers from backend records on restart |
+Everything happens in the private channel made when they applied:
 
-Database rules and role/participant checks run on the backend even when the bot
-has already checked them. The service credential is server-only; actor IDs/roles
-are assertions made by the trusted bot, never input accepted from browser clients.
-No automatic admission, rank changes or volunteer invitation DMs are introduced.
-Normal/efficient are general categories; shared matching is the default. No raid,
-SECS, rank or tenure requirements are added.
+1. A welcome when staff accept their application: the trial has started and
+   when it ends.
+2. "X from the Trial Board will be helping with your trial" each time a board member
+   picks up their trial. That member is added to the channel.
+3. They chat there, find a time, and play. Nothing is scheduled by the bot.
+4. A nudge if the channel goes quiet for 3 days, another if there are no
+   vouches a week in, and a last call 5 days before the trial ends.
+5. Staff's verdict, with a ping:
+   - **Failed**: why, in staff's words, and that the trial has ended. They
+     leave the clan (website rank and Discord roles) straight away. The channel
+     stays open for 24 hours for closing words.
+   - **Approved**: a welcome, and when they become a Quester (the end of the
+     trial period). At that time they are promoted and told so, staff are
+     pinged in the staff channel to set the in-game rank, and the channel
+     stays open for 24 more hours.
+6. After those 24 hours the bot saves the channel as an HTML transcript in the
+   transcripts channel (`TICKET_TRANSCRIPT_CHANNEL_ID`, the same one tickets
+   use) and deletes the channel. It is never deleted unless the transcript was
+   posted first.
 
-## Configure both services
+A trialist whose application predates this feature has no recorded channel;
+they get the same messages by direct message instead, and there is nothing to
+save or delete.
 
-1. Deploy the paired backend code and apply its `024_add_trial_board` migration
-   using the backend's normal `flask db upgrade` process. Do not run migrations on
-   a production database while merely testing. Backend setup: see its
-   `docs/trial-board.md`.
-2. Set the backend's `TRIAL_BOARD_GUILD_ID`, `TRIAL_BOARD_QUEUE_CHANNEL_ID`,
-   `TRIAL_BOARD_STAFF_CHANNEL_ID`, `TRIAL_BOARD_STAFF_ROLE_IDS` and
-   `TRIAL_BOARD_VOLUNTEER_ROLE_IDS`. Role lists are comma-separated. Staff and
-   volunteer role lists must be disjoint, even though a person may hold both roles.
-3. Copy `trial_board_bot/config.example.toml` to `private/trial-board.toml` in the
-   bot working directory. Fill the same guild/channel/role IDs. The bot's existing
-   `GUILD_ID` must match. The backend is authoritative: a mismatch stops delivery.
-4. Set the bot's existing `BACKEND_URL` and `BACKEND_API_KEY`. The backend's existing
-   `API_KEYS` list must accept that bot key. Set a separate `TRIAL_BOARD_API_KEY` in
-   **both** services' secret environments. Never commit keys, configs, trial data
-   or feedback, or put these credentials in website JavaScript. HTTPS is required;
-   plain HTTP is accepted by the bot only for localhost tests. Redirects are refused.
-5. Use separate private text channels for the volunteer queue and staff feedback.
-   Deny @everyone View Channel. Queue access: configured staff/volunteer roles and
-   Stabilibot. Feedback: configured staff roles and Stabilibot only. Administrators
-   inherently retain access. Existing application channels must be private to the
-   applicant, staff, bot and an intentionally assigned volunteer. Unrelated role
-   access or member overrides fail closed. The bot never changes permissions.
-6. Stabilibot needs View Channel, Send Messages, Embed Links and Read Message
-   History in those channels. No extra privileged intent, Administrator, Manage
-   Roles or Manage Channels is needed by this feature.
-7. After approving a private test, set backend `TRIAL_BOARD_ENABLED=true`, bot
-   `TRIAL_BOARD_ENABLED=true` and TOML `enabled=true`. Start the existing bot with
-   `python main.py`. Do not also run the standalone entry point with the same bot.
-8. Check `/board status`. The backend starts paused. Once the test participants,
-   channels, messages and reminder cadence are approved, use `/board resume`.
+The backend makes the rank changes (through the bot's role endpoints, like
+every other rank change); this module only posts and archives.
 
-The earlier SQLite-era config is obsolete: remove `database`, `shared_pool`,
-`offer_limit` and `trial_days` from the bot TOML. The backend environment now owns
-`TRIAL_BOARD_SHARED_POOL` (true), `TRIAL_BOARD_OFFER_LIMIT` (3), and
-`TRIAL_BOARD_TRIAL_DAYS` (14). This is a predeployment refactor; no private SQLite
-records are silently copied or discarded. If someone has already accumulated live
-SQLite data, pause and plan an explicit, backed-up migration before switching.
+## What the board sees
 
-## Workflow and commands
+A card per trial in the private queue channel, kept up to date, plus reminders:
+a trial nobody has picked up after 2 days pings the trial board role there.
+Vouches go only to the staff channel; a member can read their own back on the
+website. See [the commands](trial-board-commands.md).
 
-Staff grant the volunteer Discord role and run `/board approve`. Volunteers opt
-in separately with `/board availability`, giving 1–5 dated windows and an IANA
-timezone. `/board away` stops new offers while preserving existing bookings.
+## Roles
 
-Staff run `/trial start` with a human applicant and their private application
-channel. The applicant supplies 2–3 suitable windows. The backend offers the trial
-to up to three compatible volunteers, favouring lower workload and less recently
-offered volunteers. A volunteer picks a time and the applicant confirms it.
-Reservations count towards capacity and expire within 24 hours or five minutes
-before the session. Cross-trial overlaps are blocked under a PostgreSQL row lock.
+- **Trial board**: anyone holding one of the Trial Board roles chosen in the
+  website's settings. Giving or removing that role in Discord is the whole
+  process. The bot tells the backend as it happens and sends the full list on
+  startup and whenever the chosen roles change.
+- **Staff**: anyone holding one of the staff roles chosen there. Separately,
+  `cogs/staff_sync.py` makes holders of the `Staff` role admins on the website.
 
-A volunteer submits short private feedback after the scheduled start. Staff record
-an outcome with `/trial close`; the feature does not change admission/rank roles.
-See [all 13 commands and buttons](trial-board-commands.md).
+## Configure
 
-The backend endpoint is `POST /trial-board/actions`. The bot passes the real
-Discord actor and current role IDs; server-side checks enforce staff, volunteer
-and participant scope. The old bot `POST /trials/start` route is removed. Existing
-website application-acceptance behavior is unchanged. `/trial start` is the full
-manual entry route; a future website integration can call the backend's domain
-service directly once an accepted application is explicitly associated with its
-private Discord channel. No webhook back into the bot or website frontend change
-is required for this manual test.
+1. Deploy the backend and let its migrations run. See its `docs/trial-board.md`.
+2. Backend env: `TRIAL_BOARD_GUILD_ID` (the same server as the bot's
+   `GUILD_ID`) and `TRIAL_BOARD_API_KEY`.
+3. Bot env: `GUILD_ID`, `BACKEND_URL`, `BACKEND_API_KEY`, the same
+   `TRIAL_BOARD_API_KEY`.
+4. Channels: a private queue channel (staff and trial board roles) and a
+   private staff channel (staff roles only). `@everyone` must not see either.
+5. Permissions: View Channel, Send Messages, Embed Links and Read Message
+   History in those channels and in trial channels, plus **Manage Permissions
+   on the trial channels** so Trial Board members can be added and removed and
+   **Manage Channels** there so a finished trial's channel can be deleted.
+   In the transcripts channel: Send Messages, Embed Links and Attach Files.
+   Set `TICKET_TRANSCRIPT_CHANNEL_ID` (it falls back to `VERIFY_LOG_CHANNEL_ID`);
+   with neither set, closing a channel fails and shows up for staff on the
+   Trials page as a message that did not send, and the channel is kept.
+6. Set `TRIAL_BOARD_ENABLED=true` on both services and restart.
+7. On the website, a staff member opens Trials, then Settings, picks the two
+   channels and the roles, and saves. The board is then running; there is
+   nothing to resume, now or after later restarts.
 
-## Notifications, outages and restart
+The bot keeps no settings of its own. There is no config file: the channels,
+roles and reminder timings are stored by the backend and handed to the bot on
+every poll, so a change saved on the website applies within about 30 seconds
+and survives redeploys. The bot's `/channels` and `/roles` HTTP endpoints give
+the settings page names to choose from.
 
-The bot polls every 30 seconds; backend code performs matching, expiry and reminder
-calculations. Notifications include availability requests, targeted offers,
-proposals/bookings, approximately one-day and one-hour reminders, and staff alerts
-for stalled trials, deadlines and missing feedback. Deadlines do not reject people.
-`/board pause` stops new actions and outgoing jobs; an in-flight send may finish.
-Disable with the feature environment switches and restart; data stays in Postgres.
+Staff run the board from the website's Trials page, not from Discord: that is
+where they see problems, deal with messages that did not send, and can pause
+everything in an emergency.
 
-Only one Discord delivery worker holds the backend lease. Claimed jobs have unique
-tokens; stale acknowledgements are rejected. Failed/ambiguous deliveries hold later
-jobs for that trial. Lost claims expire to `uncertain`, including when the same bot
-stays alive. Lost receipt responses do not trigger another Discord send. Inspect
-the expected channel for footer `Trial N · delivery J`, then use `/board recover`
-with a verified message ID or an explicit retry after verifying absence.
+Channel checks fail closed: if a role or member who should not see the queue or
+staff channel can, or the backend is set up for a different server, the bot sends
+nothing and reports the reason to the backend, which shows it to staff on the
+Trials page. It rechecks every 30 seconds and carries on by itself once fixed.
 
-Backend outages fail closed. The transport retries startup after the backend
-recovers, rehydrates persistent buttons from durable backend receipts, and never
-retries a mutating HTTP request blindly. Feedback is not cached on disk by the bot.
-Keep normal PostgreSQL backups; no new private bot database volume is needed.
+## Delivery and outages
 
-## Test before enabling for the clan
+The bot polls every 30 seconds for one message at a time. If the backend is
+down nothing is sent and nothing is retried blindly. A send that may or may not
+have landed is marked uncertain and blocks that trial's later messages until
+staff check the channel and, on the Trials page, send it again or drop it. Before posting a quiet
+reminder the bot reads the channel; if people did talk while it was offline it
+reports that and drops the reminder.
 
-Use Python 3.12 and an isolated environment in each repository.
+## Tests
 
 ```sh
-# Stabilibot
-python -m pip install -r requirements.txt
+python -m pip install -r requirements.txt httpx==0.28.1
 python -m unittest discover -s tests -v
 python -m trial_board_bot.demo
 ```
 
-Bot tests cover real host loading enabled/disabled, preserved commands/handlers,
-persistent controls, HTTP credentials, timeout handling, staff-only feedback and
-receipt loss. The demo is a synthetic transport demonstration, not a live trial.
-
-Run the paired backend's tests against an isolated PostgreSQL `*_test` database
-(never production), including booking races, migration upgrade/downgrade, access
-checks and worker takeover. See that repository's setup instructions.
-
-For the private Discord acceptance test: verify unauthorized actors cannot act;
-approve and opt in a consenting volunteer; start a synthetic trial; set overlapping
-windows; propose and confirm; test conflicts/rescheduling; submit feedback and
-verify staff-only visibility; restart both services and use existing buttons;
-simulate an unavailable backend and changed channel permissions; test pause and
-receipt reconciliation. Offline tests do not replace this private live check.
+These are offline. Before enabling for the clan, run through it once on a test
+server: role add/remove, accept an application on the site, pick the trial up, check
+the channel message and access, vouch, one of each reminder, and both verdicts
+through to the transcript and the channel being deleted.

@@ -42,6 +42,11 @@ class ChannelMessageRequest(BaseModel):
     create_roles: List[str] = []
     token: str
 
+class DeleteChannelMessageRequest(BaseModel):
+    channel_id: int
+    message_id: int
+    token: str
+
 class ChannelMemberRequest(BaseModel):
     user_id: int
     # Target a channel by ID, or by name within a category.
@@ -355,11 +360,12 @@ class V1(commands.Cog):
 
                 # Only the requested roles and users ping; any other mention in the text is inert.
                 users = [discord.Object(id=user_id) for user_id in message_request.mention_users]
-                await channel.send(
+                sent = await channel.send(
                     content,
                     allowed_mentions=discord.AllowedMentions(everyone=False, users=users, roles=roles)
                 )
-                return {"message": f"Message sent to '{channel.name}'", "channel_id": str(channel.id)}
+                return {"message": f"Message sent to '{channel.name}'", "channel_id": str(channel.id),
+                        "message_id": str(sent.id)}
             except discord.errors.Forbidden:
                 logger.error("Bot doesn't have permission to create or post in the channel")
                 response.status_code = 403
@@ -368,6 +374,41 @@ class V1(commands.Cog):
                 logger.error(f"Error sending channel message: {str(e)}")
                 response.status_code = 500
                 return {"error": f"Error sending channel message: {str(e)}"}
+
+        @self.router.post("/channels/delete-message")
+        async def delete_channel_message(request: Request, response: Response, delete_request: DeleteChannelMessageRequest):
+            """Deletes a message from a text channel. A message that is already gone counts as deleted."""
+            logger.info(f"Received request to delete message {delete_request.message_id} from channel {delete_request.channel_id}")
+
+            if delete_request.token != os.getenv("API_TOKEN"):
+                logger.warning("Invalid token provided to delete_channel_message endpoint")
+                response.status_code = 401
+                return {"error": "Invalid token"}
+
+            guild = self.bot.get_guild(int(os.getenv("GUILD_ID")))
+            if not guild:
+                logger.error("Guild not found")
+                response.status_code = 404
+                return {"error": "Guild not found"}
+
+            channel = guild.get_channel(delete_request.channel_id)
+            if not isinstance(channel, discord.TextChannel):
+                response.status_code = 404
+                return {"error": f"Text channel {delete_request.channel_id} not found"}
+
+            try:
+                await channel.get_partial_message(delete_request.message_id).delete()
+            except discord.errors.NotFound:
+                logger.info(f"Message {delete_request.message_id} was already deleted")
+            except discord.errors.Forbidden:
+                logger.error("Bot doesn't have permission to delete the message")
+                response.status_code = 403
+                return {"error": "Bot doesn't have permission to delete the message"}
+            except Exception as e:
+                logger.error(f"Error deleting channel message: {str(e)}")
+                response.status_code = 500
+                return {"error": f"Error deleting channel message: {str(e)}"}
+            return {"message": f"Message deleted from '{channel.name}'"}
 
         @self.router.post("/channels/add-member")
         async def add_channel_member(request: Request, response: Response, member_request: ChannelMemberRequest):
@@ -697,6 +738,28 @@ class V1(commands.Cog):
                         "category": channel.category.name if channel.category else None,
                     })
             return {"channels": channels}
+
+        @self.router.get("/roles")
+        async def list_roles(request: Request, response: Response, token: str = None):
+            """Roles people can be given, highest first, for picking roles on the website."""
+            if token != os.getenv("API_TOKEN"):
+                logger.warning("Invalid token provided to list_roles endpoint")
+                response.status_code = 401
+                return {"error": "Invalid token"}
+
+            guild = self.bot.get_guild(int(os.getenv("GUILD_ID")))
+            if not guild:
+                logger.error("Guild not found")
+                response.status_code = 500
+                return {"error": "Guild not found"}
+
+            roles = [
+                {"id": str(role.id), "name": role.name}
+                for role in sorted(guild.roles, key=lambda role: role.position, reverse=True)
+                # Not @everyone, and not the roles Discord manages for bots and boosters.
+                if not role.is_default() and not role.managed
+            ]
+            return {"roles": roles}
 
         @self.router.post("/scheduled-events")
         async def create_scheduled_event(request: Request, response: Response, event_request: ScheduledEventRequest):
