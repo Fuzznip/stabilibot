@@ -761,6 +761,33 @@ class V1(commands.Cog):
             ]
             return {"roles": roles}
 
+        @self.router.get("/members/{user_id}")
+        async def get_membership(request: Request, response: Response, user_id: int, token: str = None):
+            """Whether a user is currently in the server."""
+            if token != os.getenv("API_TOKEN"):
+                logger.warning("Invalid token provided to get_membership endpoint")
+                response.status_code = 401
+                return {"error": "Invalid token"}
+
+            guild = self.bot.get_guild(int(os.getenv("GUILD_ID")))
+            if not guild:
+                logger.error("Guild not found")
+                response.status_code = 500
+                return {"error": "Guild not found"}
+
+            if guild.get_member(user_id) is not None:
+                return {"in_guild": True}
+            # The member cache can lag behind a fresh join; ask Discord before saying no.
+            try:
+                await guild.fetch_member(user_id)
+                return {"in_guild": True}
+            except discord.NotFound:
+                return {"in_guild": False}
+            except discord.HTTPException as e:
+                logger.error(f"Error looking up member {user_id}: {str(e)}")
+                response.status_code = 502
+                return {"error": f"Error looking up member: {str(e)}"}
+
         @self.router.post("/scheduled-events")
         async def create_scheduled_event(request: Request, response: Response, event_request: ScheduledEventRequest):
             logger.info(f"Received request to create scheduled event: {event_request.name}")
