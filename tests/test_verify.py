@@ -178,6 +178,72 @@ class UiTests(unittest.IsolatedAsyncioTestCase):
         await modal.callback(interaction)
         newcomer.add_roles.assert_not_awaited()
 
+    def welcome_channel(self, g, send=None):
+        channel = SimpleNamespace(send=send or AsyncMock())
+        g.get_channel.side_effect = lambda id: channel if id == 777 else None
+        patcher = patch.object(verify, "WELCOME_CHANNEL_ID", 777)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return channel
+
+    def assert_welcomed(self, channel, member):
+        channel.send.assert_awaited_once()
+        text = channel.send.call_args.args[0]
+        self.assertIn(text, [line.format(user=member.mention) for line in verify.WELCOME_MESSAGES])
+        self.assertFalse(channel.send.call_args.kwargs["allowed_mentions"].users)  # shown, not pinged
+
+    def test_welcome_lines_all_mention_the_user(self):
+        self.assertEqual(len(verify.WELCOME_MESSAGES), 13)
+        for line in verify.WELCOME_MESSAGES:
+            self.assertEqual(line.count("{user}"), 1, line)
+
+    async def test_rsn_verify_posts_a_welcome(self):
+        newcomer = member(1, [UNVERIFIED])
+        modal, interaction = self.rsn_submit(newcomer)
+        channel = self.welcome_channel(interaction.guild)
+        with patch.object(verify, "hiscores_total", AsyncMock(return_value=1000)):  # below the bar still verifies
+            await modal.callback(interaction)
+        self.assert_welcomed(channel, newcomer)
+
+    async def test_failed_rsn_verify_posts_no_welcome(self):
+        newcomer = member(1, [UNVERIFIED])
+        modal, interaction = self.rsn_submit(newcomer)
+        channel = self.welcome_channel(interaction.guild)
+        for answer in (False, None):
+            with patch.object(verify, "hiscores_total", AsyncMock(return_value=answer)):
+                await modal.callback(interaction)
+        interaction.guild.roles = [EVERYONE, UNVERIFIED]  # Applicant role missing
+        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
+            await modal.callback(interaction)
+        channel.send.assert_not_awaited()
+
+    async def test_welcome_failure_does_not_block_verifying(self):
+        newcomer = member(1, [UNVERIFIED])
+        modal, interaction = self.rsn_submit(newcomer)
+        self.welcome_channel(interaction.guild, send=AsyncMock(
+            side_effect=discord.Forbidden(MagicMock(status=403), "missing access")))
+        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
+            await modal.callback(interaction)
+        self.assertIn("You're verified", interaction.followup.send.call_args.args[0])
+
+    async def test_no_welcome_channel_configured_posts_nothing(self):
+        newcomer = member(1, [UNVERIFIED])
+        modal, interaction = self.rsn_submit(newcomer)
+        with patch.object(verify, "WELCOME_CHANNEL_ID", 0), \
+                patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
+            await modal.callback(interaction)
+        interaction.guild.get_channel.assert_not_called()
+        newcomer.add_roles.assert_awaited_once()
+
+    async def test_friend_yes_posts_a_welcome_and_no_does_not(self):
+        newcomer, friend = member(1, [UNVERIFIED]), member(2, [GUEST])
+        g = guild([newcomer, friend])
+        channel = self.welcome_channel(g)
+        await verify.VouchView().no.callback(self.vouch_click(friend, g, vouch_channel(1, 2)))
+        channel.send.assert_not_awaited()
+        await verify.VouchView().yes.callback(self.vouch_click(friend, g, vouch_channel(1, 2)))
+        self.assert_welcomed(channel, newcomer)
+
     def vouch_click(self, clicker, g, channel, kick_members=False):
         clicker.guild_permissions = SimpleNamespace(kick_members=kick_members)
         return SimpleNamespace(guild=g, user=clicker, channel=channel, followup=SimpleNamespace(send=AsyncMock()),

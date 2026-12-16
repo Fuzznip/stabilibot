@@ -6,6 +6,7 @@ a role named VERIFY_UNVERIFIED_ROLE exists in the guild.
 """
 import asyncio
 import os
+import random
 import re
 from datetime import timedelta
 
@@ -28,6 +29,26 @@ VOUCH_TIMEOUT_HOURS = float(os.getenv("VERIFY_VOUCH_TIMEOUT_HOURS") or 24)
 KICK_AFTER_HOURS = float(os.getenv("VERIFY_KICK_AFTER_HOURS") or 48)
 # Total level an account needs to join the clan.
 MIN_TOTAL_LEVEL = int(os.getenv("VERIFY_MIN_TOTAL_LEVEL") or 1750)
+# Where newly verified members are announced. 0 disables the announcement.
+WELCOME_CHANNEL_ID = int(os.getenv("VERIFY_WELCOME_CHANNEL_ID") or 0)
+
+# Discord's own random join messages, posted once someone verifies instead of
+# when they join (turn off Discord's join message in the server settings).
+WELCOME_MESSAGES = (
+    "{user} joined the party.",
+    "{user} is here.",
+    "Welcome, {user}. We hope you brought pizza.",
+    "A wild {user} appeared.",
+    "{user} just landed.",
+    "{user} just slid into the server.",
+    "{user} just showed up!",
+    "Welcome {user}. Say hi!",
+    "{user} hopped into the server.",
+    "Everyone welcome {user}!",
+    "Glad you're here, {user}.",
+    "Good to see you, {user}.",
+    "Yay you made it, {user}!",
+)
 
 RSN_PATTERN = re.compile(r"[A-Za-z0-9 _-]{1,12}")
 HISCORES_URL = "https://secure.runescape.com/m=hiscore_oldschool/index_lite.ws"
@@ -136,6 +157,19 @@ async def admit(member, role_name, reason):
     return True
 
 
+async def welcome(member):
+    """Announce a newly verified member, like Discord's join message. Never raises."""
+    channel = member.guild.get_channel(WELCOME_CHANNEL_ID) if WELCOME_CHANNEL_ID else None
+    if channel is None:
+        return
+    text = random.choice(WELCOME_MESSAGES).format(user=member.mention)
+    try:
+        # Discord's join message shows the mention without pinging; so does this.
+        await channel.send(text, allowed_mentions=discord.AllowedMentions.none())
+    except discord.HTTPException as error:
+        print(f"[verify] welcome for {member} failed: {error}")
+
+
 async def needs_verifying(interaction):
     """True if the clicker is Unverified; otherwise tells them and returns False."""
     unverified = get_role(interaction.guild, UNVERIFIED_ROLE)
@@ -177,6 +211,7 @@ class RsnModal(discord.ui.Modal):
             await log(interaction.guild, f"Role `{APPLICANT_ROLE}` is missing; could not verify {member.mention}.")
             return
         renamed = await set_nickname(member, rsn)
+        await welcome(member)
         nickname_note = f" Your nickname is now `{rsn}`." if renamed else ""
         if total < MIN_TOTAL_LEVEL:
             result = (
@@ -291,6 +326,7 @@ class VouchView(discord.ui.View):
             await interaction.followup.send("Verification isn't set up correctly. Please tell a staff member.")
             await log(interaction.guild, f"Role `{GUEST_ROLE}` is missing; could not verify {newcomer.mention}.")
             return
+        await welcome(newcomer)
         await log(interaction.guild, f"{newcomer.mention} verified as a guest, vouched for by {interaction.user.mention}.")
         await interaction.channel.delete(reason="Vouch request approved")
 
