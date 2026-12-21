@@ -137,9 +137,33 @@ class VouchView(discord.ui.View):
         await self.resolve(interaction, False)
 
 
-async def request_referral(guild, member, friend_id, rsn, unverified):
+def eligible_inviter(friend, user_id, unverified):
+    return friend.id != user_id and not friend.bot and unverified not in friend.roles
+
+
+def search_inviters(guild, user_id, query):
+    member = guild.get_member(user_id)
+    unverified = get_role(guild, UNVERIFIED_ROLE)
+    query = query.strip().removeprefix("@").casefold()
+    if (not member or member.bot or not unverified or unverified not in member.roles
+            or not 2 <= len(query) <= 32):
+        return []
+    matches = []
+    for friend in guild.members:
+        if not eligible_inviter(friend, user_id, unverified):
+            continue
+        names = [friend.name.casefold(), friend.display_name.casefold()]
+        if any(query in name for name in names):
+            rank = 0 if query in names else 1 if any(n.startswith(query) for n in names) else 2
+            matches.append((rank, friend.name, friend))
+    matches.sort(key=lambda item: item[:2])
+    return [{"id": str(friend.id), "name": friend.name, "display": friend.display_name}
+            for _, _, friend in matches[:8]]
+
+
+async def request_referral(guild, member, friend_id, unverified):
     friend = await guild.fetch_member(friend_id)
-    if friend.id == member.id or friend.bot or unverified in friend.roles:
+    if not eligible_inviter(friend, member.id, unverified):
         return "invalid_friend"
     allow = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True,
                                         mention_everyone=False)
@@ -150,7 +174,7 @@ async def request_referral(guild, member, friend_id, rsn, unverified):
                     member: allow, friend: allow}, reason="Verified referral request")
     try:
         await channel.send(
-            f"{friend.mention}, {member.mention} (RSN `{rsn}`) says you invited them. "
+            f"{friend.mention}, {member.mention} says you invited them. "
             "Accept to give them Guest access, or decline if you don’t know them.",
             view=VouchView(), allowed_mentions=discord.AllowedMentions(users=[friend], roles=False, everyone=False))
     except discord.HTTPException:
@@ -164,6 +188,10 @@ async def verify_member(guild, user_id, rsn, mode="applicant", friend=None):
     # Read current roles from Discord, including after retries and rejoins.
     member = await guild.fetch_member(user_id)
     unverified = get_role(guild, UNVERIFIED_ROLE)
+    if mode == "status":
+        if not unverified or member.bot:
+            return "misconfigured"
+        return "unverified" if unverified in member.roles else "verified"
     role = get_role(guild, APPLICANT_ROLE if mode == "applicant" else GUEST_ROLE)
     if not unverified or not role or unverified == role:
         return "misconfigured"
@@ -173,12 +201,13 @@ async def verify_member(guild, user_id, rsn, mode="applicant", friend=None):
                                for parsed in (parse_vouch_topic(c.topic) for c in guild.text_channels)):
         return "pending"
     if mode == "request" and friend:
-        return await request_referral(guild, member, friend, rsn, unverified)
-    if mode not in ("guest", "applicant"):
+        return await request_referral(guild, member, friend, unverified)
+    if mode not in ("guest", "applicant") or (mode == "applicant" and not rsn):
         return "ineligible"
     await member.add_roles(role, reason="Website verification")
     await member.remove_roles(unverified, reason="Website verification")
-    await set_nickname(member, rsn)
+    if mode == "applicant":
+        await set_nickname(member, rsn)
     await welcome(member)
     return "verified"
 
@@ -226,8 +255,8 @@ class Verify(commands.Cog):
         unverified = get_role(ctx.guild, UNVERIFIED_ROLE)
         visible_to = [role for role in (unverified, get_role(ctx.guild, STAFF_ROLE)) if role is not None]
         await post_panel(
-            ctx, "**Welcome to Stability!** Sign in with Discord and enter your RuneScape name "
-            "on our website. Then apply or ask a friend to confirm your guest invitation.", VerifyPanel(url),
+            ctx, "**Welcome to Stability!** Sign in with Discord and complete the security check "
+            "on our website. Then enter your RSN or choose the friend who invited you.", VerifyPanel(url),
             only_visible_to=visible_to if unverified is not None else None)
 
     @tasks.loop(minutes=10)
