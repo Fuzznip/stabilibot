@@ -21,6 +21,7 @@ class Verification(BaseModel):
     rsn: Optional[str] = None
     mode: str = "applicant"
     friend: Optional[int] = None
+    channel: Optional[int] = None
 
 
 class InviterSearch(BaseModel):
@@ -187,14 +188,14 @@ class V1(commands.Cog):
                 response.status_code = 503
                 return {"error": "Discord unavailable"}
             try:
-                result = await verify_member(guild, user_id, action.rsn, action.mode, action.friend)
+                result = await verify_member(guild, user_id, action.rsn, action.mode, action.friend, action.channel)
             except discord.NotFound:
                 result = "ineligible"
             except discord.HTTPException:
                 result = "unavailable"
             if isinstance(result, dict):
                 return result
-            if result not in ("verified", "unverified", "ineligible", "invalid_friend", "pending"):
+            if result not in ("verified", "unverified", "ineligible", "invalid_friend", "pending", "kicked"):
                 response.status_code = 503
             return {"status": result}
 

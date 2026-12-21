@@ -124,6 +124,10 @@ class VouchView(discord.ui.View):
                     if response.status == 200:
                         await channel.delete(reason="Referral resolved")
                         return
+                    if not accept and response.status == 503:
+                        await interaction.followup.send(
+                            "Couldn’t confirm the kick. Please retry the decline.", ephemeral=True)
+                        return
         except (aiohttp.ClientError, TimeoutError):
             pass
         await interaction.followup.send("Couldn’t resolve this request. It may have expired.", ephemeral=True)
@@ -132,7 +136,7 @@ class VouchView(discord.ui.View):
     async def yes(self, button, interaction):
         await self.resolve(interaction, True)
 
-    @discord.ui.button(label="No, I don’t know them", style=discord.ButtonStyle.red, custom_id="website:decline")
+    @discord.ui.button(label="No, decline and kick", style=discord.ButtonStyle.red, custom_id="website:decline")
     async def no(self, button, interaction):
         await self.resolve(interaction, False)
 
@@ -175,7 +179,7 @@ async def request_referral(guild, member, friend_id, unverified):
     try:
         await channel.send(
             f"{friend.mention}, {member.mention} says you invited them. "
-            "Accept to give them Guest access, or decline if you don’t know them.",
+            "Accept to give them Guest access. Declining will kick them from the server.",
             view=VouchView(), allowed_mentions=discord.AllowedMentions(users=[friend], roles=False, everyone=False))
     except discord.HTTPException:
         await channel.delete(reason="Could not post referral")
@@ -184,10 +188,22 @@ async def request_referral(guild, member, friend_id, unverified):
     return {"status": "waiting", "channel": str(channel.id), "expires": expires.isoformat()}
 
 
-async def verify_member(guild, user_id, rsn, mode="applicant", friend=None):
+async def verify_member(guild, user_id, rsn, mode="applicant", friend=None, channel_id=None):
     # Read current roles from Discord, including after retries and rejoins.
     member = await guild.fetch_member(user_id)
     unverified = get_role(guild, UNVERIFIED_ROLE)
+    if mode == "decline":
+        channel = guild.get_channel(channel_id)
+        if (not unverified or not channel or not friend
+                or parse_vouch_topic(channel.topic) != (user_id, friend)):
+            return "misconfigured"
+        # A stale referral must never remove someone who rejoined or gained access.
+        if (member.bot or unverified not in member.roles or not member.joined_at
+                or member.joined_at > channel.created_at
+                or any(role.name in (APPLICANT_ROLE, GUEST_ROLE, STAFF_ROLE) for role in member.roles)):
+            return "ineligible"
+        await member.kick(reason=f"Referral declined by Discord member {friend} in channel {channel_id}")
+        return "kicked"
     if mode == "status":
         if not unverified or member.bot:
             return "misconfigured"
