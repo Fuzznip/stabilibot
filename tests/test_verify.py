@@ -53,6 +53,32 @@ def vouch_channel(newcomer_id, friend_id, age_hours=1):
 
 
 class VerificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_status_reads_current_gate_without_changing_roles(self):
+        m = member(1, [GUEST])
+        g = guild([m])
+        g.fetch_member = AsyncMock(return_value=m)
+        self.assertEqual(await verify.verify_member(g, 1, None, "status"), "verified")
+        m.roles = [EVERYONE, UNVERIFIED]
+        self.assertEqual(await verify.verify_member(g, 1, None, "status"), "unverified")
+        m.add_roles.assert_not_called()
+        m.remove_roles.assert_not_called()
+        m.edit.assert_not_called()
+
+    def test_search_inviters(self):
+        newcomer = member(1, [UNVERIFIED])
+        others = [member(i, [GUEST]) for i in range(2, 13)]
+        g = guild([newcomer, member(13, bot=True), member(14, [UNVERIFIED]), *others])
+        for m in g.members:
+            m.name, m.display_name = f"alice{m.id}", "Raid friend"
+        others[-1].name = "alice"
+        found = verify.search_inviters(g, 1, "@Alice")
+        self.assertEqual(len(found), 8)
+        self.assertEqual(found[0], {"id": "12", "name": "alice", "display": "Raid friend"})
+        self.assertFalse({"1", "13", "14"} & {m["id"] for m in found})
+        self.assertTrue(verify.search_inviters(g, 1, "FRIEND"))
+        self.assertEqual(verify.search_inviters(g, 1, "a"), [])
+        self.assertEqual(verify.search_inviters(g, 2, "alice"), [])
+
     async def test_referral_pings_only_friend_and_waits_for_guest_admission(self):
         newcomer, friend = member(1, [UNVERIFIED]), member(2, [GUEST])
         g = guild([newcomer, friend])
@@ -61,7 +87,7 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         channel.id = 42
         channel.created_at = NOW
         g.create_text_channel = AsyncMock(return_value=channel)
-        result = await verify.verify_member(g, 1, "Bob", "request", 2)
+        result = await verify.verify_member(g, 1, None, "request", 2)
         self.assertEqual(result["channel"], "42")
         self.assertEqual(result["status"], "waiting")
         newcomer.add_roles.assert_not_called()
@@ -70,7 +96,9 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("<@2>", channel.send.call_args.args[0])
         self.assertEqual(channel.send.call_args.kwargs["allowed_mentions"].users, [friend])
         self.assertTrue(channel.send.call_args.kwargs["view"].is_persistent())
-        self.assertEqual(await verify.verify_member(g, 1, "Bob", "guest"), "verified")
+        self.assertNotIn("RSN", channel.send.call_args.args[0])
+        self.assertEqual(await verify.verify_member(g, 1, None, "guest"), "verified")
+        newcomer.edit.assert_not_called()
         newcomer.add_roles.assert_awaited_once_with(GUEST, reason="Website verification")
 
     async def test_only_named_referrer_can_answer_even_if_staff(self):
