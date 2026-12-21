@@ -52,231 +52,57 @@ def vouch_channel(newcomer_id, friend_id, age_hours=1):
                            created_at=NOW - timedelta(hours=age_hours), delete=AsyncMock())
 
 
-class HelperTests(unittest.TestCase):
-    def test_rsn_validation(self):
-        for good in ("Zezima", "Iron Man 99", "a-b_c"):
-            self.assertTrue(verify.valid_rsn(good), good)
-        for bad in ("", "   ", "thirteen chars", "bad!name", "http://x.co"):
-            self.assertFalse(verify.valid_rsn(bad), bad)
-
-    def test_topic_round_trip(self):
-        self.assertEqual(verify.parse_vouch_topic(verify.vouch_topic(11, 22)), (11, 22))
-        for other in (None, "", "general chat", "verify-vouch newcomer=1 friend=x"):
-            self.assertIsNone(verify.parse_vouch_topic(other))
-
-    def test_total_level_parsing(self):
-        self.assertEqual(verify.parse_total_level("123456,1812,98765432\n1,99,13034431\n"), 1812)
-        self.assertEqual(verify.parse_total_level("-1,-1,-1\n"), 0)  # unranked overall
-        for junk in ("", "<html>busy</html>", "1"):
-            self.assertIsNone(verify.parse_total_level(junk))
-
-    def test_who_can_vouch(self):
-        newcomer = member(1, [UNVERIFIED])
-        self.assertIsNone(verify.vouch_problem(newcomer, member(2, [GUEST]), UNVERIFIED))
-        self.assertIsNotNone(verify.vouch_problem(newcomer, newcomer, UNVERIFIED))
-        self.assertIsNotNone(verify.vouch_problem(newcomer, member(3, bot=True), UNVERIFIED))
-        self.assertIsNotNone(verify.vouch_problem(newcomer, member(4, [UNVERIFIED]), UNVERIFIED))
-        self.assertIsNotNone(verify.vouch_problem(newcomer, SimpleNamespace(id=5), UNVERIFIED))  # not a Member
-        self.assertIsNotNone(verify.vouch_problem(newcomer, None, UNVERIFIED))
-
-
-class UiTests(unittest.IsolatedAsyncioTestCase):
-    async def test_views_are_persistent_and_modals_serialise(self):
-        self.assertTrue(verify.VerifyPanel().is_persistent())
-        self.assertTrue(verify.VouchView().is_persistent())
-        payload = verify.FriendModal().to_dict()
-        label = payload["components"][0]
-        self.assertEqual(label["type"], discord.ComponentType.label.value)
-        self.assertEqual(label["component"]["type"], discord.ComponentType.user_select.value)
-        self.assertEqual(verify.RsnModal().to_dict()["components"][0]["components"][0]["max_length"], 12)
-
-    async def test_panel_refuses_verified_members(self):
-        clicker = member(1, [GUEST])
-        g = guild([clicker])
-        interaction = SimpleNamespace(guild=g, user=clicker, response=SimpleNamespace(send_message=AsyncMock(), send_modal=AsyncMock()))
-        await verify.VerifyPanel().clan.callback(interaction)
-        interaction.response.send_modal.assert_not_awaited()
-        clicker.roles.append(UNVERIFIED)
-        await verify.VerifyPanel().friend.callback(interaction)
-        self.assertIsInstance(interaction.response.send_modal.call_args.args[0], verify.FriendModal)
-
-    def rsn_submit(self, newcomer, rsn=" Zezima ", channel_hidden=False):
-        modal = verify.RsnModal()
-        modal.rsn.value = rsn
-        channel = MagicMock()
-        channel.overwrites_for.return_value = discord.PermissionOverwrite(view_channel=False if channel_hidden else None)
-        interaction = SimpleNamespace(guild=guild([newcomer]), user=newcomer, channel=channel,
-                                      followup=SimpleNamespace(send=AsyncMock()),
-                                      response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()))
-        return modal, interaction
-
-    async def test_result_is_also_sent_by_dm_when_the_verify_channel_is_hidden(self):
-        for hidden in (False, True):
-            newcomer = member(1, [UNVERIFIED])
-            modal, interaction = self.rsn_submit(newcomer, channel_hidden=hidden)
-            with patch.object(verify, "hiscores_total", AsyncMock(return_value=1000)):
-                await modal.callback(interaction)
-            self.assertEqual(newcomer.send.await_count, 1 if hidden else 0)
-        self.assertEqual(newcomer.send.call_args.args[0], interaction.followup.send.call_args.args[0])
-
-        newcomer = member(1, [UNVERIFIED])  # DMs closed: still verifies
-        newcomer.send.side_effect = discord.Forbidden(MagicMock(status=403), "cannot send messages to this user")
-        modal, interaction = self.rsn_submit(newcomer, channel_hidden=True)
-        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
-            await modal.callback(interaction)
-        newcomer.add_roles.assert_awaited_once()
-
-    async def test_rsn_submit_swaps_roles_and_sets_nickname(self):
-        newcomer = member(1, [UNVERIFIED])
-        modal, interaction = self.rsn_submit(newcomer)
-        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)) as lookup:
-            await modal.callback(interaction)
-        lookup.assert_awaited_once_with("Zezima")
-        newcomer.add_roles.assert_awaited_once()
-        self.assertIs(newcomer.add_roles.call_args.args[0], APPLICANT)
-        self.assertIs(newcomer.remove_roles.call_args.args[0], UNVERIFIED)
-        self.assertEqual(newcomer.edit.call_args.kwargs["nick"], "Zezima")
-        self.assertNotIn("minimum requirements", interaction.followup.send.call_args.args[0])
-
-    async def test_missing_or_unreachable_hiscores_offers_a_ticket(self):
-        newcomer = member(1, [UNVERIFIED])
-        modal, interaction = self.rsn_submit(newcomer)
-        for answer in (False, None):  # not on hiscores, hiscores unreachable
-            with patch.object(verify, "hiscores_total", AsyncMock(return_value=answer)):
-                await modal.callback(interaction)
-            self.assertIsInstance(interaction.followup.send.call_args.kwargs["view"], tickets.TicketPanel)
-        self.assertEqual(interaction.followup.send.await_count, 2)
-        newcomer.add_roles.assert_not_awaited()
-        newcomer.edit.assert_not_awaited()
-
-    async def test_below_total_requirement_still_verifies_with_a_notice(self):
-        for total in (0, verify.MIN_TOTAL_LEVEL - 1):
-            newcomer = member(1, [UNVERIFIED])
-            modal, interaction = self.rsn_submit(newcomer)
-            with patch.object(verify, "hiscores_total", AsyncMock(return_value=total)):
-                await modal.callback(interaction)
-            self.assertIs(newcomer.add_roles.call_args.args[0], APPLICANT)
-            self.assertEqual(newcomer.edit.call_args.kwargs["nick"], "Zezima")
-            message = interaction.followup.send.call_args.args[0]
-            self.assertIn("You're verified", message)
-            self.assertIn("minimum requirements", message)
-
-    async def test_nickname_refusal_does_not_block_verifying(self):
-        newcomer = member(1, [UNVERIFIED])
-        newcomer.edit.side_effect = discord.Forbidden(MagicMock(status=403), "missing permissions")
-        modal, interaction = self.rsn_submit(newcomer)
-        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
-            await modal.callback(interaction)
-        newcomer.add_roles.assert_awaited_once()
-        self.assertNotIn("nickname", interaction.followup.send.call_args.args[0])
-
-    async def test_bad_rsn_changes_nothing(self):
-        newcomer = member(1, [UNVERIFIED])
-        modal = verify.RsnModal()
-        modal.rsn.value = "discord.gg/scam"
-        interaction = SimpleNamespace(guild=guild([newcomer]), user=newcomer, response=SimpleNamespace(send_message=AsyncMock()))
-        await modal.callback(interaction)
-        newcomer.add_roles.assert_not_awaited()
-
-    def welcome_channel(self, g, send=None):
-        channel = SimpleNamespace(send=send or AsyncMock())
-        g.get_channel.side_effect = lambda id: channel if id == 777 else None
-        patcher = patch.object(verify, "WELCOME_CHANNEL_ID", 777)
-        patcher.start()
-        self.addCleanup(patcher.stop)
-        return channel
-
-    def assert_welcomed(self, channel, member):
-        channel.send.assert_awaited_once()
-        text = channel.send.call_args.args[0]
-        self.assertIn(text, [line.format(user=member.mention) for line in verify.WELCOME_MESSAGES])
-        self.assertFalse(channel.send.call_args.kwargs["allowed_mentions"].users)  # shown, not pinged
-
-    def test_welcome_lines_all_mention_the_user(self):
-        self.assertEqual(len(verify.WELCOME_MESSAGES), 13)
-        for line in verify.WELCOME_MESSAGES:
-            self.assertEqual(line.count("{user}"), 1, line)
-
-    async def test_rsn_verify_posts_a_welcome(self):
-        newcomer = member(1, [UNVERIFIED])
-        modal, interaction = self.rsn_submit(newcomer)
-        channel = self.welcome_channel(interaction.guild)
-        with patch.object(verify, "hiscores_total", AsyncMock(return_value=1000)):  # below the bar still verifies
-            await modal.callback(interaction)
-        self.assert_welcomed(channel, newcomer)
-
-    async def test_failed_rsn_verify_posts_no_welcome(self):
-        newcomer = member(1, [UNVERIFIED])
-        modal, interaction = self.rsn_submit(newcomer)
-        channel = self.welcome_channel(interaction.guild)
-        for answer in (False, None):
-            with patch.object(verify, "hiscores_total", AsyncMock(return_value=answer)):
-                await modal.callback(interaction)
-        interaction.guild.roles = [EVERYONE, UNVERIFIED]  # Applicant role missing
-        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
-            await modal.callback(interaction)
-        channel.send.assert_not_awaited()
-
-    async def test_welcome_failure_does_not_block_verifying(self):
-        newcomer = member(1, [UNVERIFIED])
-        modal, interaction = self.rsn_submit(newcomer)
-        self.welcome_channel(interaction.guild, send=AsyncMock(
-            side_effect=discord.Forbidden(MagicMock(status=403), "missing access")))
-        with patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
-            await modal.callback(interaction)
-        self.assertIn("You're verified", interaction.followup.send.call_args.args[0])
-
-    async def test_no_welcome_channel_configured_posts_nothing(self):
-        newcomer = member(1, [UNVERIFIED])
-        modal, interaction = self.rsn_submit(newcomer)
-        with patch.object(verify, "WELCOME_CHANNEL_ID", 0), \
-                patch.object(verify, "hiscores_total", AsyncMock(return_value=2000)):
-            await modal.callback(interaction)
-        interaction.guild.get_channel.assert_not_called()
-        newcomer.add_roles.assert_awaited_once()
-
-    async def test_friend_yes_posts_a_welcome_and_no_does_not(self):
+class VerificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_referral_pings_only_friend_and_waits_for_guest_admission(self):
         newcomer, friend = member(1, [UNVERIFIED]), member(2, [GUEST])
         g = guild([newcomer, friend])
-        channel = self.welcome_channel(g)
-        await verify.VouchView().no.callback(self.vouch_click(friend, g, vouch_channel(1, 2)))
-        channel.send.assert_not_awaited()
-        await verify.VouchView().yes.callback(self.vouch_click(friend, g, vouch_channel(1, 2)))
-        self.assert_welcomed(channel, newcomer)
+        g.fetch_member = AsyncMock(side_effect=g.get_member)
+        channel = AsyncMock()
+        channel.id = 42
+        channel.created_at = NOW
+        g.create_text_channel = AsyncMock(return_value=channel)
+        result = await verify.verify_member(g, 1, "Bob", "request", 2)
+        self.assertEqual(result["channel"], "42")
+        self.assertEqual(result["status"], "waiting")
+        newcomer.add_roles.assert_not_called()
+        newcomer.remove_roles.assert_not_called()
+        friend.send.assert_not_called()
+        self.assertIn("<@2>", channel.send.call_args.args[0])
+        self.assertEqual(channel.send.call_args.kwargs["allowed_mentions"].users, [friend])
+        self.assertTrue(channel.send.call_args.kwargs["view"].is_persistent())
+        self.assertEqual(await verify.verify_member(g, 1, "Bob", "guest"), "verified")
+        newcomer.add_roles.assert_awaited_once_with(GUEST, reason="Website verification")
 
-    def vouch_click(self, clicker, g, channel, kick_members=False):
-        clicker.guild_permissions = SimpleNamespace(kick_members=kick_members)
-        return SimpleNamespace(guild=g, user=clicker, channel=channel, followup=SimpleNamespace(send=AsyncMock()),
-                               response=SimpleNamespace(defer=AsyncMock(), send_message=AsyncMock()))
-
-    async def test_only_the_named_friend_or_staff_can_answer(self):
-        newcomer, friend, stranger, staff = member(1, [UNVERIFIED]), member(2, [GUEST]), member(3, [GUEST]), member(4)
+    async def test_only_named_referrer_can_answer_even_if_staff(self):
         channel = vouch_channel(1, 2)
-        g = guild([newcomer, friend, stranger, staff], [channel])
-        await verify.VouchView().yes.callback(self.vouch_click(stranger, g, channel))
-        newcomer.add_roles.assert_not_awaited()
+        g = guild()
+        g.id = verify.GUILD_ID
+        click = SimpleNamespace(channel=channel, user=member(3, [STAFF]), guild=g, response=AsyncMock())
+        await verify.VouchView().resolve(click, True)
+        click.response.send_message.assert_awaited_once()
+        click.response.defer.assert_not_awaited()
         channel.delete.assert_not_awaited()
-        await verify.VouchView().yes.callback(self.vouch_click(staff, g, channel, kick_members=True))
-        self.assertIs(newcomer.add_roles.call_args.args[0], GUEST)
-        channel.delete.assert_awaited_once()
 
-    async def test_friend_yes_admits_and_no_kicks(self):
-        newcomer, friend = member(1, [UNVERIFIED]), member(2, [GUEST])
-        channel = vouch_channel(1, 2)
-        g = guild([newcomer, friend], [channel])
-        await verify.VouchView().yes.callback(self.vouch_click(friend, g, channel))
-        self.assertIs(newcomer.add_roles.call_args.args[0], GUEST)
-        self.assertIs(newcomer.remove_roles.call_args.args[0], UNVERIFIED)
-        newcomer.kick.assert_not_awaited()
-        channel.delete.assert_awaited_once()
+    async def test_website_verification(self):
+        m = member(123, [UNVERIFIED])
+        g = guild([m])
+        g.fetch_member = AsyncMock(return_value=m)
+        channel = AsyncMock()
+        g.get_channel.return_value = channel
+        with patch.object(verify, "WELCOME_CHANNEL_ID", 1):
+            self.assertEqual(await verify.verify_member(g, 123, "Zezima"), "verified")
+        m.add_roles.assert_awaited_once_with(APPLICANT, reason="Website verification")
+        m.remove_roles.assert_awaited_once_with(UNVERIFIED, reason="Website verification")
+        m.edit.assert_awaited_once_with(nick="Zezima", reason="Verified RSN")
+        m.send.assert_not_called()
+        message = channel.send.call_args
+        self.assertIn("<@123>", message.args[0])
+        self.assertEqual(message.kwargs["allowed_mentions"].users, [m])
+        self.assertEqual(message.kwargs["allowed_mentions"].to_dict()["parse"], [])
+        m.roles = [EVERYONE, APPLICANT]
+        self.assertEqual(await verify.verify_member(g, 123, "Other"), "ineligible")
+        channel.send.assert_awaited_once()
 
-        channel = vouch_channel(1, 2)
-        await verify.VouchView().no.callback(self.vouch_click(friend, g, channel))
-        newcomer.kick.assert_awaited_once()
-        channel.delete.assert_awaited_once()
-
-
-class SweepTests(unittest.IsolatedAsyncioTestCase):
     async def sweep(self, g):
         with patch.object(discord.utils, "utcnow", return_value=NOW):
             await verify.Verify(MagicMock()).run_sweep(g)
@@ -389,6 +215,7 @@ class TicketTests(unittest.IsolatedAsyncioTestCase):
         return SimpleNamespace(created_at=NOW, author=SimpleNamespace(id=author_id, display_name=name),
                                clean_content=text, attachments=list(attachments), embeds=list(embeds))
 
+    @patch.dict(os.environ, VERIFY_URL="https://example.org/verify")
     async def test_panel_commands_turn_off_reactions_in_their_channel(self):
         for cog, command, view in ((tickets.Tickets(MagicMock()), "ticket_panel", tickets.TicketPanel),
                                    (verify.Verify(MagicMock()), "verify_panel", verify.VerifyPanel)):
@@ -408,6 +235,7 @@ class TicketTests(unittest.IsolatedAsyncioTestCase):
         await getattr(cog, command).callback(cog, SimpleNamespace(channel=channel, guild=g, respond=AsyncMock()))
         return [(call.args[0], call.kwargs["overwrite"].view_channel) for call in channel.set_permissions.call_args_list]
 
+    @patch.dict(os.environ, VERIFY_URL="https://example.org/verify")
     async def test_verify_channel_is_hidden_from_verified_members(self):
         g = guild()
         # The bot and the roles that keep access are granted before @everyone loses it.

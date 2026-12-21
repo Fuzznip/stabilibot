@@ -5,6 +5,7 @@ from discord.ext import commands
 import os
 from fastapi import APIRouter, Request, Response
 from pydantic import BaseModel
+from cogs.verify import verify_member
 import logging
 from typing import Optional, List
 from datetime import datetime
@@ -14,6 +15,13 @@ import aiohttp
 # Configure logging
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+class Verification(BaseModel):
+    token: str
+    rsn: str
+    mode: str = "applicant"
+    friend: Optional[int] = None
+
 
 class DiscordRoleAction(BaseModel):
     roles: list[str]
@@ -153,6 +161,27 @@ class V1(commands.Cog):
             logger.info("Valid token provided to root endpoint")
             return {"message": "Welcome to the API!"}
         
+        @self.router.post("/{user_id}/verify")
+        async def verify(user_id: int, action: Verification, response: Response):
+            if not action.token or action.token != os.getenv("API_TOKEN"):
+                response.status_code = 401
+                return {"error": "Invalid token"}
+            guild = self.bot.get_guild(int(os.environ["GUILD_ID"]))
+            if guild is None:
+                response.status_code = 503
+                return {"error": "Discord unavailable"}
+            try:
+                result = await verify_member(guild, user_id, action.rsn, action.mode, action.friend)
+            except discord.NotFound:
+                result = "ineligible"
+            except discord.HTTPException:
+                result = "unavailable"
+            if isinstance(result, dict):
+                return result
+            if result not in ("verified", "ineligible", "invalid_friend", "pending"):
+                response.status_code = 503
+            return {"status": result}
+
         @self.router.post("/{user_id}/roles/add")
         async def add_role(request: Request, response: Response, user_id: int, action: DiscordRoleAction):
             logger.info("Received request to add roles '%s' to user ID %d", ', '.join(action.roles), user_id)
