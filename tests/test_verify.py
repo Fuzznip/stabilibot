@@ -53,6 +53,25 @@ def vouch_channel(newcomer_id, friend_id, age_hours=1):
 
 
 class VerificationTests(unittest.IsolatedAsyncioTestCase):
+    async def test_decline_kicks_only_the_original_unverified_newcomer(self):
+        m = member(1, [UNVERIFIED], joined_hours_ago=2)
+        g = guild([m])
+        g.fetch_member = AsyncMock(return_value=m)
+        g.get_channel.return_value = vouch_channel(1, 2)
+        self.assertEqual(await verify.verify_member(g, 1, None, "decline", 2, 21), "kicked")
+        m.kick.assert_awaited_once()
+        m.add_roles.assert_not_called()
+        m.send.assert_not_called()
+        m.kick.reset_mock()
+        self.assertEqual(await verify.verify_member(g, 1, None, "decline", 3, 21), "misconfigured")
+        for roles in ([EVERYONE, GUEST], [EVERYONE, UNVERIFIED, APPLICANT]):
+            m.roles = roles
+            self.assertEqual(await verify.verify_member(g, 1, None, "decline", 2, 21), "ineligible")
+        m.roles = [EVERYONE, UNVERIFIED]
+        m.joined_at = NOW
+        self.assertEqual(await verify.verify_member(g, 1, None, "decline", 2, 21), "ineligible")
+        m.kick.assert_not_called()
+
     async def test_status_reads_current_gate_without_changing_roles(self):
         m = member(1, [GUEST])
         g = guild([m])
