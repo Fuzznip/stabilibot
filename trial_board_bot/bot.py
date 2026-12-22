@@ -78,9 +78,16 @@ def quote(text):
     return '\n'.join(f'> {line}' for line in safe(text or '').splitlines()) or '> (no reason given)'
 
 
-def closing(t):
-    """How long the trial channel stays open, for a sentence ending '... then it will be closed.'"""
-    return f"until {stamp(t['archive_at'])}" if t.get('archive_at') else 'for about a day'
+def deleted_at(t):
+    """When the trial channel will be saved and deleted, for a sentence like '... will be deleted <this>.'
+    Relative (counts down) with the exact time after it."""
+    when = t.get('archive_at')
+    return f"{stamp(when,'R')} ({stamp(when)})" if when else 'in about a day'
+
+
+def deletion_notice(t):
+    """The line a trialist sees once their channel is slated for deletion; nothing without a channel."""
+    return f"\n\n**This application will be deleted {deleted_at(t)}.**" if t.get('channel') else ''
 
 
 def private_channel(channel, roles, users=()):
@@ -298,7 +305,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
         if t['outcome']=='declined':
             return (f"Staff failed this trial. {who} is out of the clan on the website and in Discord; "
                     '**remove them from the clan in game.** Their channel is saved to transcripts and deleted '
-                    f"after it has stayed open {closing(t)}.\n\n**Reason given**\n{quote(t.get('reason'))}")
+                    f"{deleted_at(t)}.\n\n**Reason given**\n{quote(t.get('reason'))}")
         return f"Staff recorded the outcome: {t['outcome']}. Nothing else was changed."
 
     async def closing_channel(self,t,keep):
@@ -479,7 +486,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 mentions=[trialist]
                 if t['outcome']=='declined':
                     text=(f"<@{trialist}>, your trial was not successful, for this reason:\n\n{quote(t.get('reason'))}\n\n"
-                          f"Your trial has ended. This channel stays open {closing(t)} for any closing words, then it will be closed.")
+                          "Your trial has ended." + (" This channel stays open for any closing words." if t['channel'] else '')
+                          + deletion_notice(t))
                 else:
                     when=f"when your trial period ends, {stamp(t['deadline'],'F')}" if t['deadline']>time.time() else 'shortly'
                     text=f"Your trial has been approved. Welcome to Stability, <@{trialist}>! You will become a Quester {when}."
@@ -492,7 +500,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 mentions=[trialist]
                 text=(f"<@{trialist}>, your trial period is over and you are now a Quester. Congratulations! "
                       f"Staff have been asked to set your rank in game. For further ranks, see the requirements in {RANK_REQUIREMENTS} "
-                      f"and apply for a rank up at {SITE_URL}. This channel stays open {closing(t)}, then it will be closed.")
+                      f"and apply for a rank up at {SITE_URL}." + deletion_notice(t))
             else:
                 text=mention([trialist,*volunteers])+' '+{
                     'quiet':'It has been quiet here for a few days. Have you found a time to play together?',
@@ -601,8 +609,8 @@ def attach_to_bot(bot, cfg, client, standalone=False):
         await ctx.respond({
             'accepted':('Trial approved. They are told now, become a Quester when the trial period ends, '
                         'and staff are pinged then to set the in-game rank. Their channel closes a day after that.'),
-            'declined':(f"Trial failed. They are told why and are out of the clan. Their channel stays open {closing(t)}, "
-                        'then it is saved to transcripts and deleted.'),
+            'declined':("Trial failed. They are told why and are out of the clan. Their channel is saved to transcripts "
+                        f"and deleted {deleted_at(t)}."),
         }.get(outcome,'Outcome recorded. Nothing else was changed.'),ephemeral=True)
 
     @trial.command(name='undo',description='Staff: take back an approval (before the promotion) or a withdrawal given by mistake')

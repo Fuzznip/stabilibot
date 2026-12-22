@@ -259,7 +259,8 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('> Never turned up.', text)
         self.assertNotIn('@everyone', text.replace('@\u200beveryone', ''))   # staff's words cannot ping or format
         self.assertIn('\\*\\*rude', text)
-        self.assertIn('stays open until <t:1800086400:f> for any closing words', text)
+        self.assertIn('This channel stays open for any closing words.', text)
+        self.assertIn('**This application will be deleted <t:1800086400:R> (<t:1800086400:f>).**', text)
 
     async def test_approved_trial_welcomes_them_and_says_when_they_become_a_quester(self):
         await self.deliver('verdict', t=self.closed('accepted', membership='promote'))
@@ -273,7 +274,10 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_verdict_without_a_channel_goes_by_direct_message(self):
         t = self.closed('declined', channel=None, reason='Never turned up.')
         self.assertEqual(await self.deliver('verdict', t=t), (555, None))
-        self.assertIn('for about a day', self.dm.send.call_args.kwargs['embed'].description)
+        text = self.dm.send.call_args.kwargs['embed'].description
+        self.assertIn('Your trial has ended.', text)
+        self.assertNotIn('deleted', text)                               # no channel, nothing to delete
+        self.assertNotIn('This channel', text)
 
     async def test_promotion_is_announced_and_staff_are_pinged_for_the_in_game_rank(self):
         t = self.closed('accepted', archive_at=1_900_000_000)
@@ -283,7 +287,7 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn('you are now a Quester', text)
         self.assertIn('1171169057685393500', text)
         self.assertIn('https://stabilityosrs.com', text)
-        self.assertIn('until <t:1900000000:f>', text)
+        self.assertIn('**This application will be deleted <t:1900000000:R> (<t:1900000000:f>).**', text)
 
         self.assertEqual(await self.deliver('staff', t=t, event='promoted'), (555, 200))
         content, text, pinged = self.said(self.staff)
@@ -381,7 +385,7 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         ctx, author = await self.run_command('close', SimpleNamespace(id=1), 'declined', 'Never turned up.')
         self.runtime.guard.assert_awaited_once_with(ctx.interaction, True, False)   # staff only
         self.client.call.assert_awaited_once_with('close', author, applicant=1, outcome='declined', reason='Never turned up.')
-        self.assertIn('until <t:1800086400:f>', ctx.respond.call_args.args[0])
+        self.assertIn('deleted <t:1800086400:R> (<t:1800086400:f>)', ctx.respond.call_args.args[0])
 
     async def test_undo_command_is_staff_only(self):
         self.client.call.return_value = trial()
