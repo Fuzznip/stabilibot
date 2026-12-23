@@ -62,8 +62,10 @@ _invite_lock = asyncio.Lock()
 async def invite_uses(guild):
     """Use count per invite code, plus the vanity link. Needs Manage Server."""
     uses = {invite.code: invite.uses or 0 for invite in await guild.invites()}
-    if guild.vanity_url_code:
-        uses[VANITY] = (await guild.vanity_invite()).uses or 0
+    if "VANITY_URL" in guild.features:
+        vanity = await guild.vanity_invite()
+        if vanity is not None:
+            uses[VANITY] = vanity.uses or 0
     return uses
 
 
@@ -72,9 +74,9 @@ async def snapshot_invites(guild):
     async with _invite_lock:
         try:
             _invite_uses = await invite_uses(guild)
-        except discord.HTTPException as error:
+        except Exception as error:  # never let invite tracking break startup
             _invite_uses = None
-            print(f"[verify] can't read invites, join sources will be unknown: {error}")
+            print(f"[verify] can't read invites, join sources will be unknown: {error!r}")
 
 
 async def record_join(member):
@@ -83,7 +85,8 @@ async def record_join(member):
         before = _invite_uses
         try:
             after = await invite_uses(member.guild)
-        except discord.HTTPException:
+        except Exception as error:  # never let invite tracking break the join gate
+            print(f"[verify] can't read invites on join: {error!r}")
             after = None
         _invite_uses = after
         source = "unknown"
@@ -306,10 +309,10 @@ class Verify(commands.Cog):
     async def on_member_join(self, member: discord.Member):
         if member.guild.id != GUILD_ID or member.bot:
             return
-        await record_join(member)
         unverified = get_role(member.guild, UNVERIFIED_ROLE)
         if unverified is not None:
             await member.add_roles(unverified, reason="New member")
+        await record_join(member)
 
     @discord.slash_command(
         name="verify-panel", description="Staff: post the verification link in this channel",

@@ -84,13 +84,32 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         m.remove_roles.assert_not_called()
         m.edit.assert_not_called()
 
+    async def test_join_gets_unverified_even_if_invites_fail(self):
+        m = member(30)
+        g = guild([m])
+        g.id = verify.GUILD_ID
+        g.features = ["VANITY_URL"]
+        g.invites = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "missing permissions"))
+        await verify.Verify(MagicMock()).on_member_join(m)
+        m.add_roles.assert_awaited_once_with(UNVERIFIED, reason="New member")
+        self.assertEqual(verify.join_sources[30], "unknown")
+
     async def test_join_source_from_invite_use_counts(self):
         def invites(g, counts, vanity):
             g.invites = AsyncMock(return_value=[SimpleNamespace(code=c, uses=n) for c, n in counts.items()])
             g.vanity_invite = AsyncMock(return_value=SimpleNamespace(uses=vanity))
 
+        # The fake guild accepts any attribute, so check the real py-cord Guild has what we use.
+        for name in ("features", "invites", "vanity_invite"):
+            self.assertTrue(hasattr(discord.Guild, name), name)
         g = guild()
-        g.vanity_url_code = "stability"
+        g.features = []
+        g.invites = AsyncMock(return_value=[])
+        await verify.snapshot_invites(g)  # no vanity link: never asks for it
+        g.vanity_invite.assert_not_called()
+        g.features = ["VANITY_URL"]
+        g.invites = AsyncMock(side_effect=AttributeError("boom"))
+        await verify.snapshot_invites(g)  # unexpected errors don't escape
         invites(g, {"abc": 3}, 10)
         await verify.snapshot_invites(g)
         steps = [({"abc": 3}, 11, "vanity"),                 # vanity link used
