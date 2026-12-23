@@ -78,10 +78,38 @@ class VerificationTests(unittest.IsolatedAsyncioTestCase):
         g.fetch_member = AsyncMock(return_value=m)
         self.assertEqual(await verify.verify_member(g, 1, None, "status"), "verified")
         m.roles = [EVERYONE, UNVERIFIED]
-        self.assertEqual(await verify.verify_member(g, 1, None, "status"), "unverified")
+        self.assertEqual(await verify.verify_member(g, 1, None, "status"),
+                         {"status": "unverified", "join": "unknown"})
         m.add_roles.assert_not_called()
         m.remove_roles.assert_not_called()
         m.edit.assert_not_called()
+
+    async def test_join_source_from_invite_use_counts(self):
+        def invites(g, counts, vanity):
+            g.invites = AsyncMock(return_value=[SimpleNamespace(code=c, uses=n) for c, n in counts.items()])
+            g.vanity_invite = AsyncMock(return_value=SimpleNamespace(uses=vanity))
+
+        g = guild()
+        g.vanity_url_code = "stability"
+        invites(g, {"abc": 3}, 10)
+        await verify.snapshot_invites(g)
+        steps = [({"abc": 3}, 11, "vanity"),                 # vanity link used
+                 ({"abc": 4}, 11, "invite"),                 # a member's invite used
+                 ({"abc": 4, "new": 1}, 11, "invite"),       # invite made since the last join
+                 ({"abc": 5}, 12, "unknown"),                # two people joined at once
+                 ({"abc": 5}, 12, "unknown")]                # invite deleted on its last use
+        for i, (counts, vanity, expected) in enumerate(steps, start=10):
+            invites(g, counts, vanity)
+            await verify.record_join(SimpleNamespace(id=i, guild=g))
+            self.assertEqual(verify.join_sources[i], expected)
+        g.invites = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), "missing permissions"))
+        await verify.record_join(SimpleNamespace(id=20, guild=g))
+        invites(g, {"abc": 5}, 13)
+        await verify.record_join(SimpleNamespace(id=21, guild=g))  # no baseline after the failure
+        self.assertEqual((verify.join_sources[20], verify.join_sources[21]), ("unknown", "unknown"))
+        m = member(10, [UNVERIFIED])
+        g.fetch_member = AsyncMock(return_value=m)
+        self.assertEqual((await verify.verify_member(g, 10, None, "status"))["join"], "vanity")
 
     def test_search_inviters(self):
         newcomer = member(1, [UNVERIFIED])
