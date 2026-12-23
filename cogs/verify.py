@@ -3,6 +3,7 @@
 The website verifies applicants and the backend records referral decisions.
 The gate is inert until a role named VERIFY_UNVERIFIED_ROLE exists in the guild.
 """
+import asyncio
 import os
 import random
 import re
@@ -48,6 +49,51 @@ WELCOME_MESSAGES = (
 )
 
 TOPIC_PATTERN = re.compile(r"^verify-vouch newcomer=(\d+) friend=(\d+)$")
+
+# How each newcomer joined: "vanity" (the server's custom link), "invite" (anyone's
+# own invite) or "unknown". Discord doesn't tell bots, so compare invite use counts
+# before and after each join. Kept in memory: after a restart, earlier joins are unknown.
+VANITY = object()
+join_sources = {}
+_invite_uses = None
+_invite_lock = asyncio.Lock()
+
+
+async def invite_uses(guild):
+    """Use count per invite code, plus the vanity link. Needs Manage Server."""
+    uses = {invite.code: invite.uses or 0 for invite in await guild.invites()}
+    if guild.vanity_url_code:
+        uses[VANITY] = (await guild.vanity_invite()).uses or 0
+    return uses
+
+
+async def snapshot_invites(guild):
+    global _invite_uses
+    async with _invite_lock:
+        try:
+            _invite_uses = await invite_uses(guild)
+        except discord.HTTPException as error:
+            _invite_uses = None
+            print(f"[verify] can't read invites, join sources will be unknown: {error}")
+
+
+async def record_join(member):
+    global _invite_uses
+    async with _invite_lock:
+        before = _invite_uses
+        try:
+            after = await invite_uses(member.guild)
+        except discord.HTTPException:
+            after = None
+        _invite_uses = after
+        source = "unknown"
+        if before is not None and after is not None:
+            # Exactly one count went up when one person joined. Simultaneous joins,
+            # or an invite deleted on its last use, leave the source unknown.
+            used = [code for code, count in after.items() if count > before.get(code, 0)]
+            if len(used) == 1:
+                source = "vanity" if used[0] is VANITY else "invite"
+        join_sources[member.id] = source
 
 
 async def set_nickname(member, rsn):
@@ -207,7 +253,9 @@ async def verify_member(guild, user_id, rsn, mode="applicant", friend=None, chan
     if mode == "status":
         if not unverified or member.bot:
             return "misconfigured"
-        return "unverified" if unverified in member.roles else "verified"
+        if unverified not in member.roles:
+            return "verified"
+        return {"status": "unverified", "join": join_sources.get(user_id, "unknown")}
     role = get_role(guild, APPLICANT_ROLE if mode == "applicant" else GUEST_ROLE)
     if not unverified or not role or unverified == role:
         return "misconfigured"
@@ -224,6 +272,7 @@ async def verify_member(guild, user_id, rsn, mode="applicant", friend=None, chan
     await member.remove_roles(unverified, reason="Website verification")
     if mode == "applicant":
         await set_nickname(member, rsn)
+    join_sources.pop(user_id, None)
     await welcome(member)
     return "verified"
 
@@ -244,6 +293,9 @@ class Verify(commands.Cog):
         if not self.views_added:
             self.bot.add_view(VouchView())
             self.views_added = True
+        guild = self.bot.get_guild(GUILD_ID)
+        if guild is not None:
+            await snapshot_invites(guild)
         if not self.sweep.is_running():
             self.sweep.start()
 
@@ -254,6 +306,7 @@ class Verify(commands.Cog):
     async def on_member_join(self, member: discord.Member):
         if member.guild.id != GUILD_ID or member.bot:
             return
+        await record_join(member)
         unverified = get_role(member.guild, UNVERIFIED_ROLE)
         if unverified is not None:
             await member.add_roles(unverified, reason="New member")
