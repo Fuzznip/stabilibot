@@ -42,6 +42,18 @@ def transcript_channel_id():
     return int(os.getenv('TICKET_TRANSCRIPT_CHANNEL_ID') or os.getenv('VERIFY_LOG_CHANNEL_ID') or 0)
 
 
+# Discord lets anyone who can read a channel talk in its threads unless told otherwise.
+THREADS = ('send_messages_in_threads', 'create_public_threads', 'create_private_threads')
+
+
+def access(channel, speak):
+    """Channel permissions for the Trial Board: everyone reads, those on the trial also write.
+    The bot can only set permissions it has itself, so thread ones it lacks are left alone."""
+    mine = channel.permissions_for(channel.guild.me)
+    return discord.PermissionOverwrite(view_channel=True, read_message_history=True, send_messages=speak,
+                                       **{name: speak for name in THREADS if getattr(mine, name)})
+
+
 class Skip(Exception):
     """A queued message that turned out not to be needed."""
 
@@ -138,6 +150,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
         # Trial channels being watched for conversation, and when each was last reported.
         self.channels = set()
         self.reported = {}
+        # Trial channels the whole board can read, including closed ones not yet archived.
+        self.board_channels = set()
         self.quiet_days = 3
         # The channel/configuration problem last reported to the backend: text,
         # None for "all clear", or False while nothing has been reported yet.
@@ -260,12 +274,42 @@ class Runtime(commands.Cog, name='TrialBoard'):
             raise RuleError('You need the Trial Board role first.')
 
     async def trial_channel(self,t,also=()):
-        """The trialist's private channel: them, staff, and their volunteers."""
+        """The trialist's private channel: them, staff, and the Trial Board."""
         channel = self.bot.get_channel(t['channel']) or await self.bot.fetch_channel(t['channel'])
         if not isinstance(channel,discord.TextChannel) or channel.guild.id != self.cfg.guild_id:
             raise RuleError('The trial channel must be a text channel in the configured server.')
-        private_channel(channel,set(self.cfg.staff_role_ids),{t['applicant'],*t.get('volunteers',[]),*also})
+        private_channel(channel,set(self.cfg.staff_role_ids+self.cfg.volunteer_role_ids),{t['applicant'],*t.get('volunteers',[]),*also})
         return channel
+
+    async def open_to_board(self):
+        """Let every Trial Board role read every trial channel, and only read it.
+
+        Members on a trial write there through their own permission, which
+        outranks their role's. Changes nothing where it is already right, so it
+        runs on every poll and picks up new trials and changed settings.
+        """
+        board=set(self.cfg.volunteer_role_ids)
+        for ident in self.board_channels-{self.cfg.queue_channel_id,self.cfg.staff_channel_id}:
+            channel=self.bot.get_channel(ident)
+            if not isinstance(channel,discord.TextChannel) or channel.guild.id != self.cfg.guild_id:
+                continue
+            try:
+                read,write=access(channel,False),access(channel,True)
+                for target,current in list(channel.overwrites.items()):
+                    if isinstance(target,discord.Role):
+                        # A role that used to be the Trial Board's, before the settings changed.
+                        if current==read and target.id not in board and target.id not in self.cfg.staff_role_ids:
+                            await channel.set_permissions(target,overwrite=None)
+                    elif (isinstance(target,discord.Member) and self.holds_volunteer_role(target)
+                          and current.send_messages and current != write):
+                        # On the trial since before threads were closed to the rest of the board.
+                        await channel.set_permissions(target,overwrite=write)
+                for role in filter(None,map(channel.guild.get_role,board)):
+                    if channel.overwrites_for(role) != read:
+                        await channel.set_permissions(role,overwrite=read)
+            except discord.HTTPException as error:
+                log.error('Could not open trial channel %s to the Trial Board (%s); check Manage Permissions there.',
+                          ident,type(error).__name__)
 
     async def member(self,guild,user):
         return guild.get_member(user) or await guild.fetch_member(user)
@@ -277,7 +321,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 return message.created_at.timestamp()
         return None
 
-    def card(self,t):
+    def card(self,t,vouches=True):
+        """`vouches=False` for the trialist, who is never told whether anyone has vouched."""
         closed = t['status'] in ('closed','cancelled')
         title = f"Trial #{t['id']} · " + (f"closed · {t['outcome']}" if closed and t['outcome'] else t['status'])
         embed = discord.Embed(title=title,color=COLOR)
@@ -285,7 +330,8 @@ class Runtime(commands.Cog, name='TrialBoard'):
         embed.add_field(name='Channel',value=f"<#{t['channel']}>" if t['channel'] else 'Direct message')
         embed.add_field(name='Ends',value=stamp(t['deadline'],'R'))
         embed.add_field(name='Trial Board',value=mention(t['volunteers']) or 'Nobody yet',inline=False)
-        embed.add_field(name='Vouches',value=str(len(t['vouches'])))
+        if vouches:
+            embed.add_field(name='Vouches',value=str(len(t['vouches'])))
         return embed
 
     def staff_text(self,t,event):
@@ -362,6 +408,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
         self.cfg.staff_role_ids,self.cfg.volunteer_role_ids = list(remote['staff_role_ids']),list(remote['volunteer_role_ids'])
         self.quiet_days = remote.get('quiet_days',3)
         self.channels = set(data.get('channels',[]))
+        self.board_channels = set(data.get('board_channels',self.channels))
         self.ready=True
 
     @commands.Cog.listener()
@@ -389,6 +436,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 await self.report(error.args[0])
                 return
             await self.report(None)
+            await self.open_to_board()
             if not self.roles_synced:
                 await self.sync_roles()
             for _ in range(12):
@@ -501,11 +549,12 @@ class Runtime(commands.Cog, name='TrialBoard'):
                 text=(f"<@{trialist}>, your trial period is over and you are now a Quester. Congratulations! "
                       f"Staff have been asked to set your rank in game. For further ranks, see the requirements in {RANK_REQUIREMENTS} "
                       f"and apply for a rank up at {SITE_URL}." + deletion_notice(t))
+            elif data['event']=='week':
+                # Queued by an older backend. Missing vouches are not the trialist's to know about.
+                raise Skip()
             else:
                 text=mention([trialist,*volunteers])+' '+{
                     'quiet':'It has been quiet here for a few days. Have you found a time to play together?',
-                    'week':('No vouches on this trial yet. If you have not played together, now is a good time to arrange it. '
-                            'Trial Board: once you have, leave a vouch with `/trial vouch` or on the website.'),
                     'closing':f"This trial ends {stamp(t['deadline'],'R')}. If there is still something to do, now is the time."
                 }[data['event']]
             embed=discord.Embed(description=text,color=COLOR)
@@ -522,8 +571,7 @@ class Runtime(commands.Cog, name='TrialBoard'):
                     await self.client.call('activity',channel=channel.id)
                     raise Skip()
             if grant:
-                await channel.set_permissions(await self.member(channel.guild,grant),view_channel=True,
-                                              send_messages=True,read_message_history=True)
+                await channel.set_permissions(await self.member(channel.guild,grant),overwrite=access(channel,True))
             if revoke:
                 try:
                     await channel.set_permissions(await self.member(channel.guild,revoke),overwrite=None)
@@ -582,7 +630,8 @@ def attach_to_bot(bot, cfg, client, standalone=False):
             raise RuleError('This list is for the Trial Board and staff.')
         rows=(await client.call('list',ctx.author))[:30]
         text='\n'.join(
-            f"<@{t['applicant']}> · ends {stamp(t['deadline'],'R')} · {len(t['volunteers'])} from the Trial Board · {len(t['vouches'])} vouches"
+            f"<@{t['applicant']}> · ends {stamp(t['deadline'],'R')} · {len(t['volunteers'])} from the Trial Board"
+            + ('' if t['applicant']==ctx.author.id else f" · {len(t['vouches'])} vouches")
             for t in rows) or 'No open trials.'
         await ctx.respond(text[:1900],ephemeral=True)
 
@@ -590,7 +639,7 @@ def attach_to_bot(bot, cfg, client, standalone=False):
     async def status(ctx, trialist:discord.Option(discord.Member,required=False)=None):
         await command_guard(ctx)
         t=await client.call('get',ctx.author,applicant=(trialist or ctx.author).id)
-        await ctx.respond(embed=runtime.card(t),ephemeral=True)
+        await ctx.respond(embed=runtime.card(t,vouches=t['applicant'] != ctx.author.id),ephemeral=True)
 
     @trial.command(name='start',description='Staff: start a trial by hand in an existing private channel')
     async def start(ctx, trialist:discord.Member, channel:discord.TextChannel):

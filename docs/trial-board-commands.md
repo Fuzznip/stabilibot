@@ -12,14 +12,15 @@ Anyone holding the trial board role.
 
 | Command | What it does |
 |---|---|
-| `/trial join trialist:@Player` | Pick up their trial. They are told in their channel and you are added to it. Several members can join the same trial. |
-| `/trial leave trialist:@Player` | Step back. You are removed from their channel and they are told. |
+| `/trial join trialist:@Player` | Pick up their trial. They are told in their channel and you can write in it. Several members can join the same trial. |
+| `/trial leave trialist:@Player` | Step back. You can still read their channel but not write in it, and they are told. |
 | `/trial vouch trialist:@Player recommendation:recommend notes:...` | Tell staff how it went. `recommendation` is `recommend`, `more_time` or `concern`; `notes` is 5–1800 characters on communication, effort, participation and fit. Staff only. One per member per trial. |
 | `/trial list` | Open trials: time left, who from the Trial Board is on each, vouches. |
 | `/trial status trialist:@Player` | One trial's card. |
 
-Spontaneous trial? Skip `/trial join`: play, then `/trial vouch`. Vouching counts
-you as being on their trial.
+Spontaneous trial? Skip `/trial join`: play, then `/trial vouch`. Vouching does
+not put you on their trial, and the trialist is never told about it. The whole
+Trial Board can read every trial channel; join to write in one.
 
 ## Trialists
 
