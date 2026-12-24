@@ -13,10 +13,11 @@ Everything happens in the private channel made when they applied:
 1. A welcome when staff accept their application: the trial has started and
    when it ends.
 2. "X from the Trial Board will be helping with your trial" each time a board member
-   picks up their trial. That member is added to the channel.
+   picks up their trial. That member can then write in the
+   channel. Everyone else on the Trial Board can read it but not write.
 3. They chat there, find a time, and play. Nothing is scheduled by the bot.
-4. A nudge if the channel goes quiet for 3 days, another if there are no
-   vouches a week in, and a last call 5 days before the trial ends.
+4. A nudge if the channel goes quiet for 3 days, and a last call 5 days before
+   the trial ends. They are never told whether, when or by whom a vouch was given.
 5. Staff's verdict, with a ping:
    - **Failed**: why, in staff's words, and that the trial has ended. They
      leave the clan (website rank and Discord roles) straight away. The channel
@@ -40,7 +41,8 @@ every other rank change); this module only posts and archives.
 ## What the board sees
 
 A card per trial in the private queue channel, kept up to date, plus reminders:
-a trial nobody has picked up after 2 days pings the trial board role there.
+a trial nobody has picked up after 2 days pings the trial board role there, and
+one with no vouches a week in pings the members on it.
 Vouches go only to the staff channel; a member can read their own back on the
 website. See [the commands](trial-board-commands.md).
 
@@ -64,7 +66,7 @@ website. See [the commands](trial-board-commands.md).
    private staff channel (staff roles only). `@everyone` must not see either.
 5. Permissions: View Channel, Send Messages, Embed Links and Read Message
    History in those channels and in trial channels, plus **Manage Permissions
-   on the trial channels** so Trial Board members can be added and removed and
+   on the trial channels** so the Trial Board role can read them and members on a trial can write, and
    **Manage Channels** there so a finished trial's channel can be deleted.
    In the transcripts channel: Send Messages, Embed Links and Attach Files.
    Set `TICKET_TRANSCRIPT_CHANNEL_ID` (it falls back to `VERIFY_LOG_CHANNEL_ID`);
