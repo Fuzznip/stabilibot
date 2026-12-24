@@ -56,7 +56,9 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.guild = SimpleNamespace(get_member=lambda ident: SimpleNamespace(id=ident, send=self.dm.send))
         self.queue.guild = self.guild
         self.channel = SimpleNamespace(id=151, guild=self.guild, send=AsyncMock(return_value=self.sent),
-                                       set_permissions=AsyncMock(), history=History([]))
+                                       set_permissions=AsyncMock(), history=History([]),
+                                       permissions_for=lambda who: discord.Permissions.all())
+        self.guild.me = SimpleNamespace(id=2)
         self.runtime.validate_channels = AsyncMock(return_value=(self.queue, self.staff))
         self.runtime.trial_channel = AsyncMock(return_value=self.channel)
 
@@ -161,8 +163,85 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((content, pinged), (None, []))
         granted, = self.channel.set_permissions.call_args.args
         self.assertEqual(granted.id, 10)
-        self.assertEqual(self.channel.set_permissions.call_args.kwargs,
-                         dict(view_channel=True, send_messages=True, read_message_history=True))
+        allowed = self.channel.set_permissions.call_args.kwargs['overwrite']
+        self.assertTrue(allowed.view_channel and allowed.send_messages and allowed.read_message_history
+                        and allowed.send_messages_in_threads)
+
+    # ---- the whole board reads every trial channel; only those on the trial write
+
+    def real_channel(self, overwrites, permissions=None):
+        """A trial channel holding real overwrites, with board role 400 and an unrelated role 500."""
+        def role(ident):
+            made = MagicMock(spec=discord.Role)
+            made.id = ident
+            return made
+        self.roles = {i: role(i) for i in (300, 400, 401, 500)}
+        channel = MagicMock(spec=discord.TextChannel)
+        channel.id, channel.guild.id = 151, 1
+        channel.guild.get_role = self.roles.get
+        channel.permissions_for.return_value = permissions or discord.Permissions.all()
+        channel.overwrites = {self.roles.get(k, k): v for k, v in overwrites.items()}
+        channel.overwrites_for.side_effect = lambda who: channel.overwrites.get(who, discord.PermissionOverwrite())
+
+        async def store(who, overwrite):
+            channel.overwrites.pop(who, None)
+            if overwrite is not None:
+                channel.overwrites[who] = overwrite
+        channel.set_permissions = AsyncMock(side_effect=store)
+        self.runtime.bot = SimpleNamespace(get_channel=lambda ident: channel if ident == 151 else None)
+        self.addCleanup(setattr, self.runtime, 'bot', self.bot)
+        self.runtime.board_channels = {151, 100, 999}
+        return channel
+
+    async def test_board_can_read_but_not_write_in_every_trial_channel(self):
+        staff = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+        channel = self.real_channel({300: staff})
+        await self.runtime.open_to_board()
+        given = channel.overwrites[self.roles[400]]
+        self.assertTrue(given.view_channel and given.read_message_history)
+        for name in ('send_messages', 'send_messages_in_threads', 'create_public_threads', 'create_private_threads'):
+            self.assertIs(getattr(given, name), False, name)
+        self.assertEqual(channel.overwrites[self.roles[300]], staff)
+        channel.set_permissions.reset_mock()
+        await self.runtime.open_to_board()                       # already right: no Discord calls
+        channel.set_permissions.assert_not_awaited()
+
+    async def test_changed_board_role_swaps_access_and_leaves_other_roles_alone(self):
+        other = discord.PermissionOverwrite(view_channel=True, send_messages=False)
+        channel = self.real_channel({500: other})
+        await self.runtime.open_to_board()
+        self.cfg.volunteer_role_ids = [401]
+        await self.runtime.open_to_board()
+        self.assertEqual(set(channel.overwrites), {self.roles[401], self.roles[500]})
+
+    async def test_member_already_on_a_trial_keeps_writing_in_threads(self):
+        on_it, trialist = MagicMock(spec=discord.Member), MagicMock(spec=discord.Member)
+        on_it.roles, trialist.roles = [SimpleNamespace(id=400)], []
+        before = discord.PermissionOverwrite(view_channel=True, send_messages=True, read_message_history=True)
+        channel = self.real_channel({on_it: before, trialist: before})
+        await self.runtime.open_to_board()
+        self.assertTrue(channel.overwrites[on_it].send_messages_in_threads)
+        self.assertEqual(channel.overwrites[trialist], before)
+
+    async def test_bot_only_sets_permissions_it_has_and_a_refusal_stops_nothing(self):
+        limited = discord.Permissions(view_channel=True, send_messages=True, read_message_history=True)
+        channel = self.real_channel({}, limited)
+        await self.runtime.open_to_board()
+        self.assertIsNone(channel.overwrites[self.roles[400]].send_messages_in_threads)
+        channel.overwrites.clear()
+        channel.set_permissions = AsyncMock(side_effect=discord.Forbidden(MagicMock(status=403), 'no'))
+        await self.runtime.open_to_board()                       # logged, not raised
+
+    async def test_trialist_is_never_shown_vouches(self):
+        for author, shown in ((1, False), (10, True)):
+            self.client.call.return_value = trial(applicant=1, vouches=[10, 11])
+            group = next(c for c in self.bot.pending_application_commands if c.name == 'trial')
+            command = next(c for c in group.subcommands if c.name == 'status')
+            self.runtime.guard = AsyncMock()
+            ctx = SimpleNamespace(author=self.member(author, []), interaction=None, defer=AsyncMock(), respond=AsyncMock())
+            await command.callback(ctx, None)
+            names = [f.name for f in ctx.respond.call_args.kwargs['embed'].fields]
+            self.assertEqual('Vouches' in names, shown)
 
     async def test_leaving_volunteer_loses_channel_access(self):
         await self.deliver('left', t=trial(volunteers=[]), user=10)
@@ -209,14 +288,14 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([r.id for r in self.queue.send.call_args.kwargs['allowed_mentions'].roles], [400])
         self.channel.send.assert_not_awaited()   # the trialist never sees this
 
-    async def test_no_vouch_reminder_goes_to_the_trial_channel(self):
-        self.assertEqual((await self.deliver('nudge', event='week', dest='trial'))[0], 555)
-        content, text, pinged = self.said(self.channel)
-        self.assertIn('No vouches on this trial yet', text)
-        self.assertEqual((content, pinged), (None, []))
-        self.assertTrue(text.startswith('<@1> <@10> '))
-        self.assertFalse(self.channel.send.call_args.kwargs['allowed_mentions'].roles)
-        self.queue.send.assert_not_awaited()
+    async def test_no_vouch_reminder_goes_to_the_board_and_never_the_trialist(self):
+        await self.deliver('nudge', event='week', dest='queue')
+        content, text, pinged = self.said(self.queue)
+        self.assertIn('no vouches yet', text)
+        self.assertEqual(pinged, [10])
+        with self.assertRaises(Skip):                            # one queued by an older backend
+            await self.deliver('nudge', event='week', dest='trial')
+        self.channel.send.assert_not_awaited()
 
     async def test_closing_reminder_reaches_the_trial_channel(self):
         await self.deliver('nudge', event='closing', dest='trial')
@@ -473,6 +552,10 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         await self.runtime.restore()
         self.assertTrue(self.runtime.ready)
         self.assertEqual(self.runtime.channels, {151, 152})
+        self.assertEqual(self.runtime.board_channels, {151, 152})     # an older backend sends no separate list
+        self.client.call.return_value['board_channels'] = [151, 152, 153]
+        await self.runtime.restore()
+        self.assertEqual(self.runtime.board_channels, {151, 152, 153})
 
     async def test_configuration_mismatch_stops_transport(self):
         self.client.call.return_value = {'config': dict(REMOTE, guild_id=999), 'channels': []}
