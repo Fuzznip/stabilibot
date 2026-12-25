@@ -35,6 +35,7 @@ Anyone holding a configured staff role.
 | Command | What it does |
 |---|---|
 | `/trial start trialist:@Player channel:#their-channel` | Start a trial by hand. Normally not needed: accepting the application on the website starts it. Use it for members accepted before this was enabled. |
+| `/trial extend trialist:@Player days:7` | Give an open trial 1–60 more days, before or after its end date has passed. Days are added to the end date, or to today if that has passed. They are told the new date in their channel. Not possible once there is a verdict. |
 | `/trial close trialist:@Player outcome:accepted` | Give the verdict; the trial ends at once. `accepted`: they are welcomed, become a Quester when the trial period ends, and staff are pinged then to set the in-game rank. `declined` needs `reason:` (5–1000 characters, shown to the trialist): they are told why and leave the clan. Either way the channel stays open 24 hours after that, then is saved to the transcripts channel and deleted. `withdrawn` only records the outcome. |
 | `/trial undo trialist:@Player` | Take back a verdict given by mistake: an approval before the promotion has happened, or a withdrawal. The trial opens again as it was; if the trialist was already told the verdict, they are told it was a mistake. A failed trial cannot be undone. |
 
