@@ -18,6 +18,7 @@ Everything happens in the private channel made when they applied:
 3. They chat there, find a time, and play. Nothing is scheduled by the bot.
 4. A nudge if the channel goes quiet for 3 days, and a last call 5 days before
    the trial ends. They are never told whether, when or by whom a vouch was given.
+   If staff extend the trial, a ping with the new end date.
 5. Staff's verdict, with a ping:
    - **Failed**: why, in staff's words, and that the trial has ended. They
      leave the clan (website rank and Discord roles) straight away. The channel
