@@ -88,7 +88,7 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
     async def test_commands_are_the_light_helper_set(self):
         commands = {c.name: c for c in self.bot.pending_application_commands}
         self.assertEqual({c.name for c in commands['trial'].subcommands},
-                         {'join', 'leave', 'vouch', 'list', 'status', 'start', 'close', 'undo'})
+                         {'join', 'leave', 'vouch', 'list', 'status', 'start', 'extend', 'close', 'undo'})
         # Pausing, resuming and failed messages are staff's business on the website.
         self.assertNotIn('board', commands)
 
@@ -465,6 +465,21 @@ class DiscordAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.runtime.guard.assert_awaited_once_with(ctx.interaction, True, False)   # staff only
         self.client.call.assert_awaited_once_with('close', author, applicant=1, outcome='declined', reason='Never turned up.')
         self.assertIn('deleted <t:1800086400:R> (<t:1800086400:f>)', ctx.respond.call_args.args[0])
+
+    async def test_extend_command_is_staff_only_and_says_the_new_end(self):
+        self.client.call.return_value = trial()
+        ctx, author = await self.run_command('extend', SimpleNamespace(id=1), 7)
+        self.runtime.guard.assert_awaited_once_with(ctx.interaction, True, False)
+        self.client.call.assert_awaited_once_with('extend', author, applicant=1, days=7)
+        self.assertIn('<t:2000000000:F>', ctx.respond.call_args.args[0])
+
+    async def test_trialist_is_told_the_new_end_and_nothing_about_vouches(self):
+        self.assertEqual(await self.deliver('extended', t=trial(vouches=[10])), (555, 151))
+        content, text, pinged = self.said(self.channel)
+        self.assertEqual(pinged, [1])
+        self.assertIn('now runs until <t:2000000000:D>', text)
+        self.assertNotIn('vouch', text.lower())
+        self.assertNotIn('<@10>', text)
 
     async def test_undo_command_is_staff_only(self):
         self.client.call.return_value = trial()

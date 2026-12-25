@@ -529,8 +529,13 @@ class Runtime(commands.Cog, name='TrialBoard'):
             elif kind=='left':
                 revoke=data['user']
                 text=f"<@{revoke}> from the Trial Board is no longer helping with your trial."
+            elif kind=='extended':
+                # Says nothing of why: that may come from a vouch, which they are never told about.
+                mentions=[trialist]
+                text=(f"<@{trialist}>, your trial has been extended. It now runs until {stamp(t['deadline'],'D')}, "
+                      'so there is more time to play together.')
             elif kind=='verdict':
-                # The one thing in a trial worth a real ping.
+                # Worth a real ping, unlike the everyday messages above.
                 mentions=[trialist]
                 if t['outcome']=='declined':
                     text=(f"<@{trialist}>, your trial was not successful, for this reason:\n\n{quote(t.get('reason'))}\n\n"
@@ -649,6 +654,13 @@ def attach_to_bot(bot, cfg, client, standalone=False):
         await runtime.trial_channel({'channel':channel.id,'applicant':trialist.id})
         t=await client.call('create',ctx.author,applicant=trialist.id,channel=channel.id,request_id=f'discord:{ctx.interaction.id}')
         await ctx.respond(f"Trial #{t['id']} started.",ephemeral=True)
+
+    @trial.command(name='extend',description='Staff: give a trial more time, before or after it ends; they are told the new date')
+    async def extend(ctx,trialist:discord.Member,
+                     days:discord.Option(int,'Added to the end date, or to today if that has passed',min_value=1,max_value=60)):
+        await command_guard(ctx,staff=True)
+        t=await client.call('extend',ctx.author,applicant=trialist.id,days=days)
+        await ctx.respond(f"Trial #{t['id']} now ends {stamp(t['deadline'],'F')}. They will be told.",ephemeral=True)
 
     @trial.command(name='close',description='Staff: give the verdict. Approving promotes them; declining removes them from the clan')
     async def close(ctx,trialist:discord.Member,outcome:discord.Option(str,choices=['accepted','declined','withdrawn']),
